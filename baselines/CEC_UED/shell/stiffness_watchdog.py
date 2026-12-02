@@ -1,9 +1,10 @@
 """Run stiffness jobs in docker, one tmux window per GPU, and auto-resume hangs.
 
 Several servers can share one job list: run the same command (same --queue
-and job arguments) on each server. Whenever a GPU is free (memory.used <=
---free-mem-mb), it claims the next unclaimed job through a directory on the
-shared NAS (mkdir is atomic on NFS).
+and job arguments) on each server. A GPU without a job of ours claims the
+largest unclaimed job whose MEM_MIB fits its free memory (minus
+--mem-margin-mb) through a directory on the shared NAS (mkdir is atomic on
+NFS), so partly used GPUs still take smaller num_envs jobs.
 
 Run on the host, inside a tmux session, from the repository root:
     tmux new -s stiff
@@ -47,6 +48,17 @@ SCHEDULE_STEPS = 3000000000
 PROJECT_NAME = "cec_stiffness_100m"
 POLL_SECONDS = 30
 HOST = socket.gethostname()
+# GPU memory (MiB) reserved per job; the container preallocates exactly this
+# much (XLA_PYTHON_CLIENT_MEM_FRACTION). Allocator peak_bytes_in_use measured
+# on an RTX 3090 (NUM_STEPS=256, stiffness on): ippo 3834/7579/15069/14425,
+# idaac 3834/7579/15069/21988 MiB for 32/64/128/256 envs; values are peak
+# +15% rounded up, except idaac 256 (+~1 GiB so it still fits a 24 GiB GPU).
+# decoupled was not measured and reuses ippo.
+MEM_MIB = {
+    "ippo": {32: 4608, 64: 8960, 128: 17408, 256: 16640},
+    "idaac": {32: 4608, 64: 8960, 128: 17408, 256: 23040},
+}
+MEM_MIB["decoupled"] = MEM_MIB["ippo"]
 
 launch_lock = threading.Lock()
 print_lock = threading.Lock()
@@ -110,8 +122,21 @@ def read_owner(claim_dir):
         return None
 
 
-def claim_next(jobs, args, gpu):
+def job_mem(job):
+    algo, num_envs, _ = job
+    return MEM_MIB[algo][num_envs]
+
+
+def any_unclaimed(jobs, args):
+    return any(not os.path.exists(os.path.join(args.queue_dir, job_name(j)))
+               for j in jobs)
+
+
+def claim_next(jobs, args, gpu, free_mib):
+    """Claim the first unclaimed job (largest memory first) that fits."""
     for job in jobs:
+        if job_mem(job) > free_mib:
+            continue
         claim_dir = os.path.join(args.queue_dir, job_name(job))
         try:
             os.mkdir(claim_dir)
@@ -123,8 +148,9 @@ def claim_next(jobs, args, gpu):
     return None
 
 
-def run_job(gpu, job, args):
+def run_job(gpu, job, args, total_mib):
     """Returns True when the final checkpoint exists."""
+    mem_fraction = f"{job_mem(job) / total_mib:.3f}"
     algo, num_envs, seed = job
     name = job_name(job)
     log_path = os.path.join(args.log_dir, f"{name}.log")
@@ -155,6 +181,7 @@ def run_job(gpu, job, args):
         docker_cmd = [
             "docker", "run", "-it", "--rm", f"--gpus=device={gpu}", "--ipc=host",
             "--name", container,
+            "-e", f"XLA_PYTHON_CLIENT_MEM_FRACTION={mem_fraction}",
             "-v", f"{args.repo}:/app", "-v", f"{args.nas}:/app/nas",
             "-w", "/app", args.image,
             "bash", "-c", f"{train_cmd} 2>&1 | tee -a {shlex.quote(log_path)}",
@@ -165,7 +192,8 @@ def run_job(gpu, job, args):
         # xpid is a 1-second timestamp: space launches so parallel runs never
         # share a checkpoint directory.
         with launch_lock:
-            log(f"GPU{gpu} start {name} (attempt {attempt}, resume='{resume_xpid}')")
+            log(f"GPU{gpu} start {name} ({job_mem(job)} MiB, attempt {attempt}, "
+                f"resume='{resume_xpid}')")
             subprocess.run(["tmux", "respawn-pane", "-k", "-t",
                             f"{args.session}:gpu{gpu}", shlex.join(docker_cmd)],
                            check=True)
@@ -200,21 +228,21 @@ def run_job(gpu, job, args):
     return False
 
 
-def run_and_mark(gpu, job, args):
-    ok = run_job(gpu, job, args)
+def run_and_mark(gpu, job, args, total_mib):
+    ok = run_job(gpu, job, args, total_mib)
     marker = "done" if ok else "failed"
     with open(os.path.join(args.queue_dir, job_name(job), marker), "w") as f:
         f.write(f"{HOST} gpu{gpu} {time.strftime('%Y-%m-%d %H:%M:%S')}\n")
 
 
-def gpu_memory_used():
-    """{gpu index: used MiB} for every GPU on this server."""
-    used = {}
-    for line in sh("nvidia-smi", "--query-gpu=index,memory.used",
+def gpu_memory():
+    """{gpu index: (free MiB, total MiB)} for every GPU on this server."""
+    mem = {}
+    for line in sh("nvidia-smi", "--query-gpu=index,memory.used,memory.total",
                    "--format=csv,noheader,nounits").splitlines():
-        idx, mem = [x.strip() for x in line.split(",")]
-        used[idx] = int(mem)
-    return used
+        idx, used, total = [x.strip() for x in line.split(",")]
+        mem[idx] = (int(total) - int(used), int(total))
+    return mem
 
 
 def ensure_window(gpu, args):
@@ -227,32 +255,33 @@ def ensure_window(gpu, args):
 
 
 def schedule(jobs, args):
-    """Start a job on every GPU that is free (memory.used <= --free-mem-mb on
-    two consecutive checks) until no unclaimed job is left."""
+    """Keep one job on every GPU whose free memory (lower of the last two
+    checks) fits an unclaimed job, until no unclaimed job is left."""
     running = {}
-    free_streak = {}
+    prev_free = {}
     out_of_jobs = False
     while True:
         running = {g: t for g, t in running.items() if t.is_alive()}
         if out_of_jobs and not running:
             return
         if not out_of_jobs:
-            for gpu, used in gpu_memory_used().items():
+            for gpu, (free, total) in gpu_memory().items():
                 if gpu in running or (args.gpus and gpu not in args.gpus):
+                    prev_free.pop(gpu, None)
                     continue
-                free_streak[gpu] = free_streak.get(gpu, 0) + 1 if used <= args.free_mem_mb else 0
-                if free_streak[gpu] < 2:
-                    continue
-                job = claim_next(jobs, args, gpu)
+                stable_free = min(free, prev_free.get(gpu, -1))
+                prev_free[gpu] = free
+                job = claim_next(jobs, args, gpu, stable_free - args.mem_margin_mb)
                 if job is None:
-                    out_of_jobs = True
-                    log("all jobs claimed; waiting for running jobs to finish")
-                    break
-                free_streak[gpu] = 0
+                    continue
+                prev_free.pop(gpu, None)
                 ensure_window(gpu, args)
-                t = threading.Thread(target=run_and_mark, args=(gpu, job, args))
+                t = threading.Thread(target=run_and_mark, args=(gpu, job, args, total))
                 t.start()
                 running[gpu] = t
+            if not any_unclaimed(jobs, args):
+                out_of_jobs = True
+                log("all jobs claimed; waiting for running jobs to finish")
         time.sleep(POLL_SECONDS)
 
 
@@ -261,9 +290,9 @@ def main():
     p.add_argument("--queue", required=True,
                    help="shared job-list name; use the same one on every server")
     p.add_argument("--gpus", nargs="+", default=None,
-                   help="GPUs this server may use (default: all); a GPU is only "
-                        "used while its memory.used <= --free-mem-mb")
-    p.add_argument("--free-mem-mb", type=int, default=1024)
+                   help="GPUs this server may use (default: all)")
+    p.add_argument("--mem-margin-mb", type=int, default=1024,
+                   help="free memory left untouched on a GPU for others")
     p.add_argument("--algos", nargs="+", required=True, choices=TRAIN_SCRIPTS)
     p.add_argument("--seeds", nargs="+", type=int, required=True)
     p.add_argument("--num-envs", nargs="+", type=int, default=[32, 64, 128, 256])
@@ -288,7 +317,8 @@ def main():
             p.error("run inside tmux or pass --session")
         args.session = sh("tmux", "display-message", "-p", "#S")
 
-    jobs = list(itertools.product(args.algos, args.num_envs, args.seeds))
+    jobs = sorted(itertools.product(args.algos, args.num_envs, args.seeds),
+                  key=job_mem, reverse=True)
     spec = {"algos": args.algos, "num_envs": args.num_envs, "seeds": args.seeds,
             "total_steps": args.total_steps}
     os.makedirs(args.queue_dir, exist_ok=True)
@@ -313,7 +343,7 @@ def main():
 
     os.makedirs(args.log_dir, exist_ok=True)
     log(f"{HOST}: queue {args.queue_dir} ({len(jobs)} jobs), "
-        f"GPUs {args.gpus or 'all'} when <= {args.free_mem_mb} MiB used, "
+        f"GPUs {args.gpus or 'all'}, memory margin {args.mem_margin_mb} MiB, "
         f"tmux session '{args.session}', logs in {args.log_dir}")
     schedule(jobs, args)
     log("no more jobs to claim on this server")

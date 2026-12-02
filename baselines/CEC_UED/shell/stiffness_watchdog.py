@@ -298,8 +298,10 @@ def schedule(jobs, args):
                 continue
             prev_free.pop(gpu, None)
             ensure_window(gpu, args)
+            # daemon: Ctrl-C on the watchdog exits at once (containers keep
+            # running and are stopped when the watchdog is started again).
             t = threading.Thread(target=run_and_mark,
-                                 args=(gpu, job, args, total, oom_skip))
+                                 args=(gpu, job, args, total, oom_skip), daemon=True)
             t.start()
             running[gpu] = t
         time.sleep(POLL_SECONDS)
@@ -318,7 +320,7 @@ def main():
     p.add_argument("--num-envs", nargs="+", type=int, default=[32, 64, 128, 256])
     p.add_argument("--total-steps", type=int, default=300000000)
     p.add_argument("--idle-minutes", type=float, default=10)
-    p.add_argument("--max-restarts", type=int, default=5)
+    p.add_argument("--max-restarts", type=int, default=3)
     p.add_argument("--image", default="wilf93/jax_ued:v6")
     p.add_argument("--nas", default="/mnt/nas/wonsang/crossenv_ued")
     p.add_argument("--queue-root", default=None,
@@ -358,6 +360,11 @@ def main():
         if (read_owner(claim_dir) == HOST
                 and not os.path.exists(os.path.join(claim_dir, "done"))
                 and not os.path.exists(os.path.join(claim_dir, "failed"))):
+            # Killing the tmux pane does not stop the container, so stop the
+            # previous watchdog's container before the job can run again.
+            for c in sh("docker", "ps", "-q", "-f",
+                        f"name=^stiff_{job_name(job)}_").split():
+                sh("docker", "stop", "-t", "30", c)
             shutil.rmtree(claim_dir)
             log(f"released own unfinished claim {job_name(job)}")
 

@@ -7,9 +7,14 @@ Inputs:
   * ``--xp-root`` / ``--pcg-xp-root``: output directories of
     ``bash_test_general.sh`` / ``bash_test_general_pcg.sh`` (origin/gradient),
     laid out as ``<root>/<MODEL>/envs<N>/...XP_results.csv``.
+  * ``--hp-root`` (optional): output directory of
+    ``bash_test_general_human_proxy.sh``, laid out as
+    ``<root>/<MODEL>/envs<N>/<MODEL>_<layout>_BC_results.csv``.
 
 A run's XP is the mean reward of every cross-seed pairing it takes part in
 (both seats, partner restricted to ``--seeds``, self-pairs excluded).
+A run's human-proxy score is its mean reward with the BC partners
+(all BC seeds, both seats), averaged with equal weight over the fixed layouts.
 """
 from __future__ import annotations
 
@@ -44,6 +49,7 @@ def parse_args():
     parser.add_argument("--gsnr-runs-csv", type=Path, required=True)
     parser.add_argument("--xp-root", type=Path, required=True)
     parser.add_argument("--pcg-xp-root", type=Path, required=True)
+    parser.add_argument("--hp-root", type=Path, default=None)
     parser.add_argument("--seeds", type=int, nargs="+", required=True)
     parser.add_argument("--algorithms", nargs="+", default=("CEC", "CEC_IDAAC"))
     parser.add_argument("--num-envs", type=int, nargs="+", default=(32, 64, 128, 256))
@@ -92,8 +98,22 @@ def load_xp(args) -> pd.DataFrame:
             )
             if not pcg_path.exists():
                 print(f"Missing PCG XP: {pcg_path}")
+            layout_hp = []
+            if args.hp_root is not None:
+                for layout in FIXED_LAYOUTS:
+                    path = (
+                        args.hp_root / algorithm / f"envs{num_envs}"
+                        / f"{algorithm}_{layout}_BC_results.csv"
+                    )
+                    if not path.exists():
+                        print(f"Missing human-proxy result: {path}")
+                        continue
+                    layout_hp.append(
+                        pd.read_csv(path).groupby("model_seed")["reward"].mean().to_dict()
+                    )
             for seed in args.seeds:
                 fixed_values = [xp[seed] for xp in layout_xp if seed in xp]
+                hp_values = [hp[seed] for hp in layout_hp if seed in hp]
                 rows.append({
                     "algorithm": algorithm,
                     "num_envs": num_envs,
@@ -104,6 +124,10 @@ def load_xp(args) -> pd.DataFrame:
                         if len(fixed_values) == len(FIXED_LAYOUTS) else np.nan
                     ),
                     "xp_pcg": pcg_xp.get(seed, np.nan),
+                    "human_proxy": (
+                        float(np.mean(hp_values))
+                        if len(hp_values) == len(FIXED_LAYOUTS) else np.nan
+                    ),
                 })
     return pd.DataFrame(rows)
 
@@ -142,12 +166,9 @@ def format_correlations(result: dict) -> str:
     return "\n".join(lines)
 
 
-def plot(df: pd.DataFrame, args, results: dict):
-    fig, axes = plt.subplots(1, 2, figsize=(11, 4.2))
-    for ax, (xp_column, title) in zip(
-        axes,
-        (("xp_fixed", "5 Fixed Tasks"), ("xp_pcg", "100 Procedurally Generated Tasks")),
-    ):
+def plot(df: pd.DataFrame, args, results: dict, panels):
+    fig, axes = plt.subplots(1, len(panels), figsize=(5.5 * len(panels), 4.2))
+    for ax, (xp_column, title, ylabel) in zip(axes, panels):
         for algorithm in args.algorithms:
             for num_envs in args.num_envs:
                 points = df[
@@ -166,9 +187,14 @@ def plot(df: pd.DataFrame, args, results: dict):
                     linewidth=0.6,
                 )
         ax.set_title(title)
-        ax.set_xlabel("Value-gradient GSNR (training mean)")
-        ax.set_ylabel("XP Reward")
+        part = next((p for p in ("trunk", "head") if f"_{p}_" in args.metric), None)
+        ax.set_xlabel(
+            f"Value-{part} GSNR (training mean)" if part
+            else "Value-gradient GSNR (training mean)"
+        )
+        ax.set_ylabel(ylabel)
         ax.grid(alpha=0.3)
+        ax.ticklabel_format(axis="x", style="sci", scilimits=(0, 0))
         # Below the axes so the summary never hides data points.
         ax.text(
             0.0, -0.2, format_correlations(results[xp_column]),
@@ -204,10 +230,16 @@ def main():
     df = load_xp(args).merge(gsnr, on=["algorithm", "num_envs", "seed"], how="left")
     df.to_csv(args.output_dir / "gsnr_vs_xp_runs.csv", index=False)
 
-    results = {column: correlations(df, column) for column in ("xp_fixed", "xp_pcg")}
+    panels = [
+        ("xp_fixed", "5 Fixed Tasks", "XP Reward"),
+        ("xp_pcg", "100 Procedurally Generated Tasks", "XP Reward"),
+    ]
+    if args.hp_root is not None:
+        panels.append(("human_proxy", "Human Proxy (5 Fixed Tasks)", "Reward with Human Proxy"))
+    results = {column: correlations(df, column) for column, _, _ in panels}
     for column, result in results.items():
         print(f"== {column}\n{format_correlations(result)}")
-    plot(df, args, results)
+    plot(df, args, results, panels)
 
 
 if __name__ == "__main__":

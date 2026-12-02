@@ -19,6 +19,9 @@ pmon) for --idle-minutes is stopped; only containers started by this
 watchdog are ever stopped, other users' GPU work is ignored. If its
 final checkpoint (seed{S}_ckpt0*_updates*.pkl) exists it is marked done;
 otherwise it is relaunched with RESUME_XPID taken from its log.
+A job that dies with a GPU out-of-memory error is not retried on that GPU:
+its claim is released so another GPU or server (where it fits) takes it
+later. Each watchdog keeps running until every job is done or failed.
 
 Claims live in <queue-root>/<queue>/<job>/ (owner, done, failed). Restarting
 the watchdog on the same server re-takes that server's unfinished jobs and
@@ -109,6 +112,14 @@ def is_finished(run_dir, seed):
     )
 
 
+def oom_in_log(log_path, offset):
+    """True if the log written since byte offset shows a GPU OOM."""
+    with open(log_path, "rb") as f:
+        f.seek(offset)
+        text = f.read().decode(errors="ignore")
+    return "RESOURCE_EXHAUSTED" in text or "out of memory" in text
+
+
 def job_name(job):
     algo, num_envs, seed = job
     return f"{algo}_envs{num_envs}_seed{seed}"
@@ -127,15 +138,17 @@ def job_mem(job):
     return MEM_MIB[algo][num_envs]
 
 
-def any_unclaimed(jobs, args):
-    return any(not os.path.exists(os.path.join(args.queue_dir, job_name(j)))
+def all_finished(jobs, args):
+    return all(any(os.path.exists(os.path.join(args.queue_dir, job_name(j), m))
+                   for m in ("done", "failed"))
                for j in jobs)
 
 
-def claim_next(jobs, args, gpu, free_mib):
-    """Claim the first unclaimed job (largest memory first) that fits."""
+def claim_next(jobs, args, gpu, free_mib, oom_skip):
+    """Claim the first unclaimed job (largest memory first) that fits and
+    has not run out of memory on this GPU before."""
     for job in jobs:
-        if job_mem(job) > free_mib:
+        if job_mem(job) > free_mib or (job, gpu) in oom_skip:
             continue
         claim_dir = os.path.join(args.queue_dir, job_name(job))
         try:
@@ -149,7 +162,7 @@ def claim_next(jobs, args, gpu, free_mib):
 
 
 def run_job(gpu, job, args, total_mib):
-    """Returns True when the final checkpoint exists."""
+    """Returns "done" (final checkpoint exists), "oom" or "failed"."""
     mem_fraction = f"{job_mem(job) / total_mib:.3f}"
     algo, num_envs, seed = job
     name = job_name(job)
@@ -158,7 +171,7 @@ def run_job(gpu, job, args, total_mib):
     run_dir = run_dir_from_log(log_path)
     if is_finished(run_dir, seed):
         log(f"GPU{gpu} already finished {name} ({run_dir})")
-        return True
+        return "done"
     resume_xpid = os.path.basename(run_dir.rstrip("/")) if run_dir else ""
 
     for attempt in range(args.max_restarts + 1):
@@ -188,6 +201,7 @@ def run_job(gpu, job, args, total_mib):
         ]
         with open(log_path, "a") as f:
             f.write(f"\n===== {HOST} attempt {attempt} GPU{gpu} {train_cmd}\n")
+        log_start = os.path.getsize(log_path)
 
         # xpid is a 1-second timestamp: space launches so parallel runs never
         # share a checkpoint directory.
@@ -219,19 +233,26 @@ def run_job(gpu, job, args, total_mib):
         run_dir = run_dir_from_log(log_path)
         if is_finished(run_dir, seed):
             log(f"GPU{gpu} done {name} ({run_dir})")
-            return True
+            return "done"
+        if not hung and oom_in_log(log_path, log_start):
+            log(f"GPU{gpu} {name}: out of memory, releasing it for another GPU")
+            return "oom"
         if not hung:
             log(f"GPU{gpu} {name} exited without final ckpt; see {log_path}")
         if run_dir:
             resume_xpid = os.path.basename(run_dir.rstrip("/"))
     log(f"GPU{gpu} GAVE UP {name} after {args.max_restarts} restarts, see {log_path}")
-    return False
+    return "failed"
 
 
-def run_and_mark(gpu, job, args, total_mib):
-    ok = run_job(gpu, job, args, total_mib)
-    marker = "done" if ok else "failed"
-    with open(os.path.join(args.queue_dir, job_name(job), marker), "w") as f:
+def run_and_mark(gpu, job, args, total_mib, oom_skip):
+    result = run_job(gpu, job, args, total_mib)
+    claim_dir = os.path.join(args.queue_dir, job_name(job))
+    if result == "oom":
+        oom_skip.add((job, gpu))
+        shutil.rmtree(claim_dir)
+        return
+    with open(os.path.join(claim_dir, result), "w") as f:
         f.write(f"{HOST} gpu{gpu} {time.strftime('%Y-%m-%d %H:%M:%S')}\n")
 
 
@@ -256,32 +277,31 @@ def ensure_window(gpu, args):
 
 def schedule(jobs, args):
     """Keep one job on every GPU whose free memory (lower of the last two
-    checks) fits an unclaimed job, until no unclaimed job is left."""
+    checks) fits an unclaimed job, until every job is done or failed (a
+    released OOM job can come back at any time)."""
     running = {}
     prev_free = {}
-    out_of_jobs = False
+    oom_skip = set()  # (job, gpu) pairs that ran out of memory here
     while True:
         running = {g: t for g, t in running.items() if t.is_alive()}
-        if out_of_jobs and not running:
+        if not running and all_finished(jobs, args):
             return
-        if not out_of_jobs:
-            for gpu, (free, total) in gpu_memory().items():
-                if gpu in running or (args.gpus and gpu not in args.gpus):
-                    prev_free.pop(gpu, None)
-                    continue
-                stable_free = min(free, prev_free.get(gpu, -1))
-                prev_free[gpu] = free
-                job = claim_next(jobs, args, gpu, stable_free - args.mem_margin_mb)
-                if job is None:
-                    continue
+        for gpu, (free, total) in gpu_memory().items():
+            if gpu in running or (args.gpus and gpu not in args.gpus):
                 prev_free.pop(gpu, None)
-                ensure_window(gpu, args)
-                t = threading.Thread(target=run_and_mark, args=(gpu, job, args, total))
-                t.start()
-                running[gpu] = t
-            if not any_unclaimed(jobs, args):
-                out_of_jobs = True
-                log("all jobs claimed; waiting for running jobs to finish")
+                continue
+            stable_free = min(free, prev_free.get(gpu, -1))
+            prev_free[gpu] = free
+            job = claim_next(jobs, args, gpu, stable_free - args.mem_margin_mb,
+                             oom_skip)
+            if job is None:
+                continue
+            prev_free.pop(gpu, None)
+            ensure_window(gpu, args)
+            t = threading.Thread(target=run_and_mark,
+                                 args=(gpu, job, args, total, oom_skip))
+            t.start()
+            running[gpu] = t
         time.sleep(POLL_SECONDS)
 
 
@@ -346,7 +366,7 @@ def main():
         f"GPUs {args.gpus or 'all'}, memory margin {args.mem_margin_mb} MiB, "
         f"tmux session '{args.session}', logs in {args.log_dir}")
     schedule(jobs, args)
-    log("no more jobs to claim on this server")
+    log("all jobs are done or failed")
 
 
 if __name__ == "__main__":

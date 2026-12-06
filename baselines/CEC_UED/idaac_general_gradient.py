@@ -1771,7 +1771,9 @@ def main(config):
         "filepath": filepath,
         "fcp_prefix": fcp_prefix,
         "finetune_appendage": finetune_appendage,
-        "rng": rng,
+        # Host copy: final_save_callback pickles this inside an io_callback,
+        # where reading a device array can deadlock the GPU (0-byte ckpt).
+        "rng": np.asarray(rng),
         "num_updates": num_updates,
     }
 

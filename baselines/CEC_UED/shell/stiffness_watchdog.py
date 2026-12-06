@@ -17,7 +17,8 @@ live training output of its current job (docker run ... python ...).
 A job whose own container processes stay at 0% SM utilization (nvidia-smi
 pmon) for --idle-minutes is stopped; only containers started by this
 watchdog are ever stopped, other users' GPU work is ignored. If its
-final checkpoint (seed{S}_ckpt0*_updates*.pkl) exists it is marked done;
+final checkpoint (seed{S}_ckpt0*_updates*.pkl) exists and is non-empty it
+is marked done;
 otherwise it is relaunched with RESUME_XPID taken from its log.
 A job that dies with a GPU out-of-memory error is not retried on that GPU:
 its claim is released so another GPU or server (where it fits) takes it
@@ -77,10 +78,14 @@ def sh(*cmd):
 
 
 def container_gpu_util(gpu, container):
-    """Max SM% of this container's processes only (other users are ignored)."""
+    """Max SM% of this container's processes only (other users are ignored).
+    None if nvidia-smi fails (e.g. driver/library version mismatch)."""
     pids = set(sh("docker", "top", container, "-eo", "pid").split()[1:])
+    out = sh("nvidia-smi", "pmon", "-c", "1", "-s", "u", "-i", str(gpu))
+    if not out.startswith("#"):
+        return None
     util = 0
-    for line in sh("nvidia-smi", "pmon", "-c", "1", "-s", "u", "-i", str(gpu)).splitlines():
+    for line in out.splitlines():
         fields = line.split()
         if line.startswith("#") or len(fields) < 4 or fields[1] not in pids:
             continue
@@ -107,8 +112,11 @@ def run_dir_from_log(log_path):
 
 
 def is_finished(run_dir, seed):
-    return bool(run_dir) and bool(
-        glob.glob(os.path.join(run_dir, f"seed{seed}_ckpt0*_updates*.pkl"))
+    """A final checkpoint exists and is non-empty (a save that hangs inside
+    pickle.dump leaves a 0-byte file)."""
+    return bool(run_dir) and any(
+        os.path.getsize(p) > 0
+        for p in glob.glob(os.path.join(run_dir, f"seed{seed}_ckpt0*_updates*.pkl"))
     )
 
 
@@ -221,7 +229,10 @@ def run_job(gpu, job, args, total_mib):
         hung = False
         while container_running(container):
             time.sleep(POLL_SECONDS)
-            if container_gpu_util(gpu, container) == 0:
+            util = container_gpu_util(gpu, container)
+            if util is None:  # unknown: never treat as idle
+                continue
+            if util == 0:
                 idle_since = idle_since or time.time()
                 if time.time() - idle_since >= args.idle_minutes * 60:
                     hung = True
@@ -261,7 +272,10 @@ def gpu_memory():
     mem = {}
     for line in sh("nvidia-smi", "--query-gpu=index,memory.used,memory.total",
                    "--format=csv,noheader,nounits").splitlines():
-        idx, used, total = [x.strip() for x in line.split(",")]
+        fields = [x.strip() for x in line.split(",")]
+        if len(fields) != 3 or not all(f.isdigit() for f in fields):
+            continue  # nvidia-smi error text: claim nothing this round
+        idx, used, total = fields
         mem[idx] = (int(total) - int(used), int(total))
     return mem
 

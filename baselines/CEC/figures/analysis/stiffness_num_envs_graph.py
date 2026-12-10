@@ -55,6 +55,12 @@ def parse_args() -> argparse.Namespace:
         "--target-timesteps", type=int, default=DEFAULT_TARGET_TIMESTEPS
     )
     parser.add_argument(
+        "--num-steps",
+        type=int,
+        default=None,
+        help="Only include runs whose NUM_STEPS equals this value.",
+    )
+    parser.add_argument(
         "--min-progress",
         type=float,
         default=0.95,
@@ -145,6 +151,11 @@ def fetch_run_means(args: argparse.Namespace):
         except (TypeError, ValueError):
             continue
         if total_timesteps != args.target_timesteps:
+            continue
+        if (
+            args.num_steps is not None
+            and run.config.get("NUM_STEPS") != args.num_steps
+        ):
             continue
         summary_env_step = finite_float(run.summary.get("env_step"))
         if summary_env_step is None:
@@ -371,6 +382,8 @@ def main():
     aggregate_rows = aggregate(run_rows)
 
     suffix = f"{args.target_timesteps // 1_000_000}m"
+    if args.num_steps is not None:
+        suffix += f"_ns{args.num_steps}"
     run_csv = args.output_dir / f"stiffness_run_means_{suffix}.csv"
     aggregate_csv = args.output_dir / f"stiffness_num_envs_aggregate_{suffix}.csv"
     figure_path = args.output_dir / f"stiffness_vs_num_envs_{suffix}.pdf"

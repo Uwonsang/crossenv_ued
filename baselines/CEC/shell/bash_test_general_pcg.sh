@@ -33,6 +33,8 @@ all_models=(
   CEC_ADV
   CEC_FCP
   CEC_IDAAC_FCP
+  dcecp
+  idaac_fcp_cec_pp
   E3T
   FCP
   FCP_Fixed
@@ -75,7 +77,7 @@ all_layouts=(
 )
 
 for model in "${models[@]}"; do
-  if [[ "${model}" == "CEC" || "${model}" == "CEC_IDAAC" || "${model}" == "CEC_IDAAC_small" || "${model}" == "CEC_DAAC" || "${model}" == "CEC_decouple" || "${model}" == "CEC_ADV" ]]; then
+  if [[ "${model}" == "CEC" || "${model}" == "CEC_IDAAC" || "${model}" == "CEC_IDAAC_small" || "${model}" == "CEC_DAAC" || "${model}" == "CEC_decouple" || "${model}" == "CEC_ADV" || "${model}" == "dcecp" || "${model}" == "idaac_fcp_cec_pp" ]]; then
     selected_envs=("${model_num_envs_values[@]}")
     selected_layouts=(cramped_room_9)
   elif [[ "${model}" == "CEC_FCP" || "${model}" == "CEC_IDAAC_FCP" ]]; then
@@ -100,7 +102,7 @@ for model in "${models[@]}"; do
 
   for model_num_envs in "${selected_envs[@]}"; do
     model_output_dir="${output_dir%/}/${model}"
-    if [[ "${model}" == "CEC" || "${model}" == "CEC_IDAAC" || "${model}" == "CEC_IDAAC_small" || "${model}" == "CEC_DAAC" || "${model}" == "CEC_decouple" || "${model}" == "CEC_ADV" ]]; then
+    if [[ "${model}" == "CEC" || "${model}" == "CEC_IDAAC" || "${model}" == "CEC_IDAAC_small" || "${model}" == "CEC_DAAC" || "${model}" == "CEC_decouple" || "${model}" == "CEC_ADV" || "${model}" == "dcecp" || "${model}" == "idaac_fcp_cec_pp" ]]; then
       model_output_dir="${model_output_dir}/envs${model_num_envs}"
     fi
 

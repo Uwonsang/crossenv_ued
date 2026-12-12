@@ -363,12 +363,13 @@ def main(config):
     model_name = config["model_name"]
     scalable_model_names = {
         "CEC", "CEC_IDAAC", "CEC_IDAAC_small", "CEC_DAAC", "CEC_decouple", "CEC_ADV",
+        "dcecp", "idaac_fcp_cec_pp",
     }
     finetune_model_names = {"CEC_Finetune", "CEC_IDAAC_Finetune"}
     # DAAC/decouple checkpoints share the IDAAC actor parameter names.
     idaac_model_names = {
         "CEC_IDAAC", "CEC_IDAAC_Finetune", "CEC_DAAC", "CEC_decouple",
-        "CEC_IDAAC_FCP",
+        "CEC_IDAAC_FCP", "dcecp", "idaac_fcp_cec_pp",
     }
     rnn_model_names = {
         "CEC",

@@ -253,9 +253,11 @@ def main(config):
     # Load all models for current ckpt id
     ##################
 
-    scalable_model_names = {"CEC", "CEC_IDAAC"}
+    scalable_model_names = {"CEC", "CEC_IDAAC", "dcecp", "idaac_fcp_cec_pp"}
     finetune_model_names = {"CEC_Finetune", "CEC_IDAAC_Finetune"}
-    idaac_model_names = {"CEC_IDAAC", "CEC_IDAAC_Finetune", "CEC_IDAAC_FCP"}
+    idaac_model_names = {
+        "CEC_IDAAC", "CEC_IDAAC_Finetune", "CEC_IDAAC_FCP", "dcecp", "idaac_fcp_cec_pp",
+    }
     if config.get("OUTPUT_DIR"):
         save_path_final = config["OUTPUT_DIR"]
     else:

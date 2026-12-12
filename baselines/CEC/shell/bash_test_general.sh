@@ -33,6 +33,8 @@ all_models=(
   CEC_ADV
   CEC_FCP
   CEC_IDAAC_FCP
+  dcecp
+  idaac_fcp_cec_pp
   E3T
   FCP
   FCP_Fixed
@@ -76,7 +78,7 @@ layouts=(
 
 for layout in "${layouts[@]}"; do
   for model in "${models[@]}"; do
-    if [[ "${model}" == "CEC" || "${model}" == "CEC_IDAAC" || "${model}" == "CEC_IDAAC_small" || "${model}" == "CEC_DAAC" || "${model}" == "CEC_decouple" || "${model}" == "CEC_ADV" ]]; then
+    if [[ "${model}" == "CEC" || "${model}" == "CEC_IDAAC" || "${model}" == "CEC_IDAAC_small" || "${model}" == "CEC_DAAC" || "${model}" == "CEC_decouple" || "${model}" == "CEC_ADV" || "${model}" == "dcecp" || "${model}" == "idaac_fcp_cec_pp" ]]; then
       selected_envs=("${model_num_envs_values[@]}")
     else
       selected_envs=("${model_num_envs_values[0]}")
@@ -95,7 +97,7 @@ for layout in "${layouts[@]}"; do
       model_output_dir=""
       if [[ -n "${output_dir}" ]]; then
         model_output_dir="${output_dir%/}/${model}"
-        if [[ "${model}" == "CEC" || "${model}" == "CEC_IDAAC" || "${model}" == "CEC_IDAAC_small" || "${model}" == "CEC_DAAC" || "${model}" == "CEC_decouple" || "${model}" == "CEC_ADV" ]]; then
+        if [[ "${model}" == "CEC" || "${model}" == "CEC_IDAAC" || "${model}" == "CEC_IDAAC_small" || "${model}" == "CEC_DAAC" || "${model}" == "CEC_decouple" || "${model}" == "CEC_ADV" || "${model}" == "dcecp" || "${model}" == "idaac_fcp_cec_pp" ]]; then
           model_output_dir="${model_output_dir}/envs${model_num_envs}"
         fi
       fi

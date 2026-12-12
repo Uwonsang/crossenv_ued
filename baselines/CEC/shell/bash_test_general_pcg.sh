@@ -35,6 +35,10 @@ all_models=(
   CEC_IDAAC_FCP
   dcecp
   idaac_fcp_cec_pp
+  CEC_stiffness_300m
+  CEC_stiffness_1b
+  CEC_IDAAC_stiffness_300m
+  CEC_IDAAC_stiffness_1b
   E3T
   FCP
   FCP_Fixed
@@ -77,7 +81,7 @@ all_layouts=(
 )
 
 for model in "${models[@]}"; do
-  if [[ "${model}" == "CEC" || "${model}" == "CEC_IDAAC" || "${model}" == "CEC_IDAAC_small" || "${model}" == "CEC_DAAC" || "${model}" == "CEC_decouple" || "${model}" == "CEC_ADV" || "${model}" == "dcecp" || "${model}" == "idaac_fcp_cec_pp" ]]; then
+  if [[ "${model}" == "CEC" || "${model}" == "CEC_IDAAC" || "${model}" == "CEC_IDAAC_small" || "${model}" == "CEC_DAAC" || "${model}" == "CEC_decouple" || "${model}" == "CEC_ADV" || "${model}" == "dcecp" || "${model}" == "idaac_fcp_cec_pp" || "${model}" == "CEC_stiffness_300m" || "${model}" == "CEC_stiffness_1b" || "${model}" == "CEC_IDAAC_stiffness_300m" || "${model}" == "CEC_IDAAC_stiffness_1b" ]]; then
     selected_envs=("${model_num_envs_values[@]}")
     selected_layouts=(cramped_room_9)
   elif [[ "${model}" == "CEC_FCP" || "${model}" == "CEC_IDAAC_FCP" ]]; then
@@ -89,7 +93,7 @@ for model in "${models[@]}"; do
     selected_layouts=("${all_layouts[@]}")
   fi
 
-  if [[ "${model}" == "CEC_FCP" || "${model}" == "CEC_IDAAC_FCP" ]]; then
+  if [[ "${model}" == "CEC_FCP" || "${model}" == "CEC_IDAAC_FCP" || "${model}" == "CEC_stiffness_1b" || "${model}" == "CEC_IDAAC_stiffness_1b" ]]; then
     model_seeds="[0,1,2]"
     model_seed_label="0,1,2"
   elif [[ "${model}" == "IPPO" ]]; then
@@ -102,7 +106,7 @@ for model in "${models[@]}"; do
 
   for model_num_envs in "${selected_envs[@]}"; do
     model_output_dir="${output_dir%/}/${model}"
-    if [[ "${model}" == "CEC" || "${model}" == "CEC_IDAAC" || "${model}" == "CEC_IDAAC_small" || "${model}" == "CEC_DAAC" || "${model}" == "CEC_decouple" || "${model}" == "CEC_ADV" || "${model}" == "dcecp" || "${model}" == "idaac_fcp_cec_pp" ]]; then
+    if [[ "${model}" == "CEC" || "${model}" == "CEC_IDAAC" || "${model}" == "CEC_IDAAC_small" || "${model}" == "CEC_DAAC" || "${model}" == "CEC_decouple" || "${model}" == "CEC_ADV" || "${model}" == "dcecp" || "${model}" == "idaac_fcp_cec_pp" || "${model}" == "CEC_stiffness_300m" || "${model}" == "CEC_stiffness_1b" || "${model}" == "CEC_IDAAC_stiffness_300m" || "${model}" == "CEC_IDAAC_stiffness_1b" ]]; then
       model_output_dir="${model_output_dir}/envs${model_num_envs}"
     fi
 

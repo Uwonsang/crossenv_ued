@@ -198,6 +198,8 @@ def main(config):
         "FCP",
         "FCP_Fixed",
         "IPPO",
+        "CEC_stiffness_300m",
+        "CEC_stiffness_1b",
         *popart_model_names,
     }
 
@@ -210,15 +212,25 @@ def main(config):
     else:
         from jaxmarl.viz.toy_coop_jitted_visualizer import render_fn
 
+    # Stiffness-ablation checkpoints: same architecture/seed layout as CEC / CEC_IDAAC,
+    # trained for a different total update budget, stored one extra directory level down
+    # (<base_dir>/<budget>/envs<N>/seed<seed>/...) under a separate MODEL_PATH.
+    stiffness_model_dirs = {
+        "CEC_stiffness_300m": ("CEC_stiffness_256", "300m"),
+        "CEC_stiffness_1b": ("CEC_stiffness_256", "1b"),
+        "CEC_IDAAC_stiffness_300m": ("CEC_IDAAC_stiffness_256", "300m"),
+        "CEC_IDAAC_stiffness_1b": ("CEC_IDAAC_stiffness_256", "1b"),
+    }
     scalable_model_names = {
         "CEC", "CEC_IDAAC", "CEC_IDAAC_small", "CEC_DAAC", "CEC_decouple", "CEC_ADV",
-        "dcecp", "idaac_fcp_cec_pp",
+        "dcecp", "idaac_fcp_cec_pp", *stiffness_model_dirs,
     }
     finetune_model_names = {"CEC_Finetune", "CEC_IDAAC_Finetune"}
     # DAAC/decouple checkpoints share the IDAAC actor parameter names.
     idaac_model_names = {
         "CEC_IDAAC", "CEC_IDAAC_Finetune", "CEC_DAAC", "CEC_decouple",
         "CEC_IDAAC_FCP", "dcecp", "idaac_fcp_cec_pp",
+        "CEC_IDAAC_stiffness_300m", "CEC_IDAAC_stiffness_1b",
     }
     if config.get("OUTPUT_DIR"):
         save_path_final = config["OUTPUT_DIR"]
@@ -241,7 +253,14 @@ def main(config):
     def find_model_path(seed):
         model_root = f"{config['MODEL_PATH']}/{model_name}"
 
-        if model_name in scalable_model_names:
+        if model_name in stiffness_model_dirs:
+            base_dir, budget = stiffness_model_dirs[model_name]
+            model_root = f"{config['MODEL_PATH']}/{base_dir}/{budget}"
+            patterns = [
+                f"{model_root}/envs{config['MODEL_NUM_ENVS']}/seed{seed}/"
+                f"seed{seed}_ckpt*.pkl"
+            ]
+        elif model_name in scalable_model_names:
             patterns = [
                 f"{model_root}/{config['MODEL_NUM_ENVS']}/seed{seed}/"
                 f"seed{seed}_ckpt*.pkl"

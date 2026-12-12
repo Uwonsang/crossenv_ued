@@ -361,15 +361,22 @@ def get_rollouts(model_param_1, model_param_2, config, env, network, seed=0, res
 def main(config):
     config = OmegaConf.to_container(config)
     model_name = config["model_name"]
+    stiffness_model_dirs = {
+        "CEC_stiffness_300m": ("CEC_stiffness_256", "300m"),
+        "CEC_stiffness_1b": ("CEC_stiffness_256", "1b"),
+        "CEC_IDAAC_stiffness_300m": ("CEC_IDAAC_stiffness_256", "300m"),
+        "CEC_IDAAC_stiffness_1b": ("CEC_IDAAC_stiffness_256", "1b"),
+    }
     scalable_model_names = {
         "CEC", "CEC_IDAAC", "CEC_IDAAC_small", "CEC_DAAC", "CEC_decouple", "CEC_ADV",
-        "dcecp", "idaac_fcp_cec_pp",
+        "dcecp", "idaac_fcp_cec_pp", *stiffness_model_dirs,
     }
     finetune_model_names = {"CEC_Finetune", "CEC_IDAAC_Finetune"}
     # DAAC/decouple checkpoints share the IDAAC actor parameter names.
     idaac_model_names = {
         "CEC_IDAAC", "CEC_IDAAC_Finetune", "CEC_DAAC", "CEC_decouple",
         "CEC_IDAAC_FCP", "dcecp", "idaac_fcp_cec_pp",
+        "CEC_IDAAC_stiffness_300m", "CEC_IDAAC_stiffness_1b",
     }
     rnn_model_names = {
         "CEC",
@@ -379,6 +386,8 @@ def main(config):
         "FCP",
         "FCP_Fixed",
         "IPPO",
+        "CEC_stiffness_300m",
+        "CEC_stiffness_1b",
     }
 
     ##################
@@ -410,7 +419,14 @@ def main(config):
 
     def find_model_path(seed):
         model_root = f"{config['MODEL_PATH']}/{model_name}"
-        if model_name in scalable_model_names:
+        if model_name in stiffness_model_dirs:
+            base_dir, budget = stiffness_model_dirs[model_name]
+            model_root = f"{config['MODEL_PATH']}/{base_dir}/{budget}"
+            patterns = [
+                f"{model_root}/envs{config['MODEL_NUM_ENVS']}/seed{seed}/"
+                f"seed{seed}_ckpt*.pkl"
+            ]
+        elif model_name in scalable_model_names:
             patterns = [
                 f"{model_root}/{config['MODEL_NUM_ENVS']}/seed{seed}/"
                 f"seed{seed}_ckpt*.pkl"

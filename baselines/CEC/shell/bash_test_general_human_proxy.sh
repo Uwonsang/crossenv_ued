@@ -31,6 +31,10 @@ all_models=(
   CEC_IDAAC_FCP
   dcecp
   idaac_fcp_cec_pp
+  CEC_stiffness_300m
+  CEC_stiffness_1b
+  CEC_IDAAC_stiffness_300m
+  CEC_IDAAC_stiffness_1b
   E3T
   FCP
   FCP_Fixed
@@ -74,13 +78,13 @@ layouts=(
 
 for layout in "${layouts[@]}"; do
   for model in "${models[@]}"; do
-    if [[ "${model}" == "CEC" || "${model}" == "CEC_IDAAC" || "${model}" == "dcecp" || "${model}" == "idaac_fcp_cec_pp" ]]; then
+    if [[ "${model}" == "CEC" || "${model}" == "CEC_IDAAC" || "${model}" == "dcecp" || "${model}" == "idaac_fcp_cec_pp" || "${model}" == "CEC_stiffness_300m" || "${model}" == "CEC_stiffness_1b" || "${model}" == "CEC_IDAAC_stiffness_300m" || "${model}" == "CEC_IDAAC_stiffness_1b" ]]; then
       selected_envs=("${model_num_envs_values[@]}")
     else
       selected_envs=("${model_num_envs_values[0]}")
     fi
     for model_num_envs in "${selected_envs[@]}"; do
-      if [[ "${model}" == "CEC_FCP" || "${model}" == "CEC_IDAAC_FCP" ]]; then
+      if [[ "${model}" == "CEC_FCP" || "${model}" == "CEC_IDAAC_FCP" || "${model}" == "CEC_stiffness_1b" || "${model}" == "CEC_IDAAC_stiffness_1b" ]]; then
         model_seeds="[0,1,2]"
         model_seed_label="0,1,2"
       elif [[ "${model}" == "IPPO" ]]; then
@@ -93,7 +97,7 @@ for layout in "${layouts[@]}"; do
       model_output_dir=""
       if [[ -n "${output_dir}" ]]; then
         model_output_dir="${output_dir%/}/${model}"
-        if [[ "${model}" == "CEC" || "${model}" == "CEC_IDAAC" || "${model}" == "dcecp" || "${model}" == "idaac_fcp_cec_pp" ]]; then
+        if [[ "${model}" == "CEC" || "${model}" == "CEC_IDAAC" || "${model}" == "dcecp" || "${model}" == "idaac_fcp_cec_pp" || "${model}" == "CEC_stiffness_300m" || "${model}" == "CEC_stiffness_1b" || "${model}" == "CEC_IDAAC_stiffness_300m" || "${model}" == "CEC_IDAAC_stiffness_1b" ]]; then
           model_output_dir="${model_output_dir}/envs${model_num_envs}"
         fi
       fi

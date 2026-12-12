@@ -10,6 +10,9 @@
 #   bash baselines/CEC_UED/shell/run_lane.sh 0 0.40 idaac 128 3 4 5
 #   bash baselines/CEC_UED/shell/run_lane.sh 1 0.42 ippo 256 3 4 5
 #   bash baselines/CEC_UED/shell/run_lane.sh 1 0.42 ippo 128 3 4 5
+#
+# TOTAL_TIMESTEPS defaults to 300M; override via env var for other lengths:
+#   TOTAL_TIMESTEPS=1000000000 bash baselines/CEC_UED/shell/run_lane.sh 1 0.55 idaac 256 3 4 5
 
 set -uo pipefail
 
@@ -25,6 +28,7 @@ NUM_ENVS=$4
 shift 4
 SEEDS=("$@")
 (( ${#SEEDS[@]} )) || SEEDS=(3 4 5)
+TOTAL_TIMESTEPS=${TOTAL_TIMESTEPS:-300000000}
 
 LOG_DIR=logs/run_lane
 mkdir -p "${LOG_DIR}"
@@ -38,7 +42,7 @@ for seed in "${SEEDS[@]}"; do
     CUDA_VISIBLE_DEVICES=${GPU} XLA_PYTHON_CLIENT_MEM_FRACTION=${MEM_FRACTION} \
     python -u "baselines/CEC_UED/${ALGO}_general_gradient.py" \
         ENV_KWARGS.layout=cramped_room_9 NUM_ENVS="${NUM_ENVS}" SEED="${seed}" \
-        TOTAL_TIMESTEPS=300000000 MAX_TRAIN_STEPS=3000000000 \
+        TOTAL_TIMESTEPS="${TOTAL_TIMESTEPS}" MAX_TRAIN_STEPS=3000000000 \
         STIFFNESS.ENABLED=True STIFFNESS.CHUNK_SIZE=16 STIFFNESS.INTERVAL_ENV_STEPS=0 \
         PROJECT=cec_stiffness_100m WANDB_MODE=online \
         2>&1 | tee -a "${log}"

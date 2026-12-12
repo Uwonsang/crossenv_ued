@@ -26,6 +26,7 @@ from actor_networks import (
     ActorCriticE3T,
     ActorCriticRNN,
     IDAACActorRNN,
+    IDAACActorRNNSmall,
 )
 
 HUMAN_PROXY_MODULE_DIR = os.path.abspath(

@@ -93,7 +93,7 @@ for model in "${models[@]}"; do
     selected_layouts=("${all_layouts[@]}")
   fi
 
-  if [[ "${model}" == "CEC_FCP" || "${model}" == "CEC_IDAAC_FCP" || "${model}" == "CEC_stiffness_1b" || "${model}" == "CEC_IDAAC_stiffness_1b" ]]; then
+  if [[ "${model}" == "CEC_FCP" || "${model}" == "CEC_IDAAC_FCP" ]]; then
     model_seeds="[0,1,2]"
     model_seed_label="0,1,2"
   elif [[ "${model}" == "IPPO" ]]; then

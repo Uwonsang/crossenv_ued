@@ -85,7 +85,7 @@ for layout in "${layouts[@]}"; do
       selected_envs=("${model_num_envs_values[0]}")
     fi
     for model_num_envs in "${selected_envs[@]}"; do
-      if [[ "${model}" == "CEC_FCP" || "${model}" == "CEC_IDAAC_FCP" || "${model}" == "CEC_stiffness_1b" || "${model}" == "CEC_IDAAC_stiffness_1b" ]]; then
+      if [[ "${model}" == "CEC_FCP" || "${model}" == "CEC_IDAAC_FCP" ]]; then
         model_seeds="[0,1,2]"
         model_seed_label="0,1,2"
       elif [[ "${model}" == "IPPO" ]]; then

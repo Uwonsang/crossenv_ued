@@ -1,0 +1,12 @@
+defaults:
+  - fcp_final_baseline
+  - _self_
+
+NUM_ENVS: 32
+FCP_POOL_SEEDS: [0, 1, 2, 3, 5, 6]
+FCP_OUTPUT_DIR: null
+DAAC_ADV_COEF: 0.25
+IDAAC_ORDER_COEF: 0.001
+IDAAC_USE_NONLINEAR_CLF: false
+IDAAC_CLF_HIDDEN_SIZE: 4
+FCP_filepath: /mnt/nas/wonsang/crossenv_ued/models/ICRL/IPPO

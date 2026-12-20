@@ -29,34 +29,14 @@ import time
 import yaml
 from algo_utils import make_eval_envs_overcooked, EVAL_LAYOUTS_9, load_human_proxy_params, BCPolicy, get_finetune_checkpoint_path
 
-from gradient_conflict_utils import (
-    compute_layout_gradient_metrics,
-    empty_layout_gradient_metrics,
-)
-from representation_metrics import (
-    compute_optimizer_update_metrics,
-    compute_minibatch_penultimate_metrics,
-    empty_penultimate_metrics,
-    first_epoch_first_minibatch_indices,
-)
 from value_diagnostics import compute_value_diagnostics
-from evaluation_metrics import (
-    EVAL_CRITIC_STAT_NAMES,
-    add_evaluation_metrics_to_log_dict,
-    compute_evaluation_critic_statistics,
-    empty_evaluation_metrics,
-)
-from sharpness import (
-    collect_final_sharpness_batch,
-    compute_keskar_sharpness,
-)
 from critic_loss_surface import (
     build_critic_loss_surface_settings,
     save_critic_loss_surface_snapshots,
 )
 
 
-# Parameter groups used consistently by gradient diagnostics and norm metrics.
+# Parameter groups used for critic loss surface snapshots.
 # Each group contains the shared encoder/RNN, its branch, and its output head.
 ACTOR_TRUNK_KEYS = (
     "Conv_0", "Conv_1", "Dense_0", "Dense_1", "ScannedRNN_0",
@@ -205,27 +185,6 @@ class ActorCriticRNN(nn.Module):
         obs, dones, agent_positions = x
         batch_size, num_envs, flattened_obs_dim = obs.shape
 
-        # Intermediate feature norms are only materialized during the
-        # diagnostic apply(..., mutable=["intermediates"]) call. Recording
-        # per-sample norms avoids retaining every Conv/Dense activation while
-        # adding no norm-computation overhead to ordinary rollout/update
-        # forwards.
-
-        collect_intermediates = (
-            not self.is_initializing()
-            and self.is_mutable_collection("intermediates")
-        )
-
-        def record_feature_norm(name, features):
-            if collect_intermediates:
-                feature_vectors = features.reshape(
-                    (batch_size, num_envs, -1)
-                )
-                sample_norms = jnp.linalg.norm(feature_vectors, axis=-1)
-                self.sow(
-                    "intermediates", f"feature_norm_{name}", sample_norms
-                )
-
         if self.config["CONV_NET"]:
             if self.config["ENV_NAME"] == "overcooked":
                 reshaped_obs = obs.reshape(-1, 9,9,26)
@@ -240,7 +199,6 @@ class ActorCriticRNN(nn.Module):
                 bias_init=constant(0.0),
             )(reshaped_obs)
             embedding = nn.relu(embedding)
-            record_feature_norm("shared_conv_0", embedding)
 
             embedding = nn.Conv(
                 # features=32 if "9" in self.config['layout_name'] and self.config["ENV_NAME"] == "overcooked") else self.config["FC_DIM_SIZE"],
@@ -250,7 +208,6 @@ class ActorCriticRNN(nn.Module):
                 bias_init=constant(0.0),
             )(embedding)
             embedding = nn.relu(embedding)
-            record_feature_norm("shared_conv_1", embedding)
 
             embedding = embedding.reshape((batch_size, num_envs, -1))
         else:
@@ -260,7 +217,6 @@ class ActorCriticRNN(nn.Module):
             self.config["FC_DIM_SIZE"] * 2, kernel_init=orthogonal(np.sqrt(2)), bias_init=constant(0.0)
         )(embedding)
         embedding = nn.relu(embedding)
-        record_feature_norm("shared_dense_0", embedding)
 
         embedding = nn.Dense(
             # self.config["FC_DIM_SIZE"] * 2 if "9" in self.config['layout_name'] else self.config["FC_DIM_SIZE"],
@@ -268,7 +224,6 @@ class ActorCriticRNN(nn.Module):
             kernel_init=orthogonal(np.sqrt(2)), bias_init=constant(0.0)
         )(embedding)
         embedding = nn.relu(embedding)
-        record_feature_norm("shared_dense_1", embedding)
 
         if self.config["LSTM"]:
             rnn_in = (embedding, dones)
@@ -277,10 +232,6 @@ class ActorCriticRNN(nn.Module):
             embedding = nn.Dense(self.config["GRU_HIDDEN_DIM"], kernel_init=orthogonal(2), bias_init=constant(0.0))(embedding)
             embedding = nn.relu(embedding)
         embedding = embedding.reshape((batch_size, num_envs, -1))
-        record_feature_norm("shared_recurrent", embedding)
-
-        if not self.is_initializing():
-            self.sow("intermediates", "shared_penultimate", embedding)
 
         #########
         # Actor
@@ -289,26 +240,19 @@ class ActorCriticRNN(nn.Module):
             embedding
         )
         actor_mean = nn.relu(actor_mean)
-        record_feature_norm("actor_hidden_0", actor_mean)
         actor_mean = nn.Dense(self.config["GRU_HIDDEN_DIM"] * 3 // 4, kernel_init=orthogonal(2), bias_init=constant(0.0))(
             actor_mean
         )
         actor_mean = nn.relu(actor_mean)
-        record_feature_norm("actor_hidden_1", actor_mean)
         actor_mean = nn.Dense(
             self.config["GRU_HIDDEN_DIM"] // 2, kernel_init=orthogonal(2), bias_init=constant(0.0)
         )(actor_mean)
         actor_mean = nn.relu(actor_mean)
-        record_feature_norm("actor_hidden_2", actor_mean)
         if self.config["ENV_NAME"] == "overcooked":
             actor_mean = nn.Dense(self.config["GRU_HIDDEN_DIM"] // 4, kernel_init=orthogonal(2), bias_init=constant(0.0))(
                 actor_mean
             )
             actor_mean = nn.relu(actor_mean)  # extra layer 1
-            record_feature_norm("actor_hidden_3", actor_mean)
-
-        if not self.is_initializing():
-            self.sow("intermediates", "actor_penultimate", actor_mean)
 
         actor_mean = nn.Dense(
             self.action_dim, kernel_init=orthogonal(0.01), bias_init=constant(0.0)
@@ -323,26 +267,19 @@ class ActorCriticRNN(nn.Module):
             embedding
         )
         critic = nn.relu(critic)
-        record_feature_norm("critic_hidden_0", critic)
         critic = nn.Dense(self.config["FC_DIM_SIZE"], kernel_init=orthogonal(2), bias_init=constant(0.0))(
             critic
         )
         critic = nn.relu(critic)
-        record_feature_norm("critic_hidden_1", critic)
         if self.config["ENV_NAME"] == "overcooked":
             critic = nn.Dense(self.config["FC_DIM_SIZE"] * 3 // 4, kernel_init=orthogonal(2), bias_init=constant(0.0))(
                 critic
             )
             critic = nn.relu(critic)  # extra layer 1
-            record_feature_norm("critic_hidden_2", critic)
             critic = nn.Dense(self.config["FC_DIM_SIZE"] // 2, kernel_init=orthogonal(2), bias_init=constant(0.0))(
                 critic
             )
             critic = nn.relu(critic)  # extra layer 2
-            record_feature_norm("critic_hidden_3", critic)
-
-        if not self.is_initializing():
-            self.sow("intermediates", "critic_penultimate", critic)
 
         critic = nn.Dense(1, kernel_init=orthogonal(1.0), bias_init=constant(0.0))(
             critic
@@ -384,7 +321,7 @@ def ppo_loss(
     network, params, initial_hstate, traj_batch, advantages, targets,
     ego_mask, config,
 ):
-    """The PPO objective used by both training and final sharpness.
+    """The PPO objective for the CECP learner.
 
     ego_mask zeroes the frozen partner's seat: those stored actions/log_probs
     are the learner's samples that were never executed, so RL losses use only
@@ -728,12 +665,10 @@ def make_train(
 
             advantages, targets, td_errors = _calculate_gae(traj_batch, last_val)
 
-            # ── per-layout gradient conflict ──────────────────────────────
             _LAYOUT_NAMES = [
                 "cramped_room_9", "asymm_advantages_9", "coord_ring_9",
                 "counter_circuit_9", "forced_coord_9",
             ]
-            original_params = train_state.params
 
             # per-step layout id, classified pre-step inside _env_step, already tiled to actors
             _actor_layout_full = traj_batch.layout_id  # (NUM_STEPS, NUM_ACTORS)
@@ -755,71 +690,6 @@ def make_train(
                     jnp.equal(update_steps, int(config["NUM_UPDATES"]) - 1),
                 ),
                 jnp.equal(update_steps, update_step),
-            )
-
-            layout_gradient_window_steps = int(
-                config["GRAD_CONFLICT_WINDOW_STEPS"]
-            )
-            def _compute_layout_gradient(_):
-                layout_gradient_traj = jax.tree.map(
-                    lambda x: x[:layout_gradient_window_steps],
-                    traj_batch,
-                )
-                return compute_layout_gradient_metrics(
-                    network=network,
-                    original_params=original_params,
-                    initial_hstate=initial_hstate,
-                    traj_batch=layout_gradient_traj,
-                    advantages=advantages[:layout_gradient_window_steps],
-                    value_targets=targets[:layout_gradient_window_steps],
-                    layout_ids_full=(
-                        _layout_ids_full[:layout_gradient_window_steps]
-                    ),
-                    layout_names=_LAYOUT_NAMES,
-                    config=config,
-                    num_agents=env.num_agents,
-                )
-
-            layout_gradient_metrics = jax.lax.cond(
-                run_eval,
-                _compute_layout_gradient,
-                lambda _: empty_layout_gradient_metrics(_LAYOUT_NAMES),
-                operand=None,
-            )
-
-            # Use exactly the actor subset that the first epoch's first PPO
-            # minibatch will consume. Time remains contiguous and each actor's
-            # matching initial recurrent state is preserved.
-            def _compute_representation_metrics(_):
-                first_minibatch_indices = first_epoch_first_minibatch_indices(
-                    rng,
-                    config["NUM_ACTORS"],
-                    config["NUM_MINIBATCHES"],
-                )
-                representation_hstate = jax.tree.map(
-                    lambda h: jnp.take(h, first_minibatch_indices, axis=0),
-                    initial_hstate,
-                )
-                representation_traj = jax.tree.map(
-                    lambda x: jnp.take(x, first_minibatch_indices, axis=1),
-                    traj_batch,
-                )
-                return compute_minibatch_penultimate_metrics(
-                    network,
-                    original_params,
-                    representation_hstate,
-                    (
-                        representation_traj.obs,
-                        representation_traj.done,
-                        representation_traj.agent_positions,
-                    ),
-                )
-
-            representation_metrics = jax.lax.cond(
-                run_eval,
-                _compute_representation_metrics,
-                lambda _: empty_penultimate_metrics(),
-                operand=None,
             )
 
             # UPDATE NETWORK
@@ -844,19 +714,8 @@ def make_train(
                         train_state.params, init_hstate, traj_batch, advantages, targets
                     )
 
-                    # Match SimBaV2's optimizer-update semantics: measure the
-                    # parameter state used by this minibatch immediately before
-                    # applying its gradient, then average across minibatches.
-                    optimizer_update_metrics = compute_optimizer_update_metrics(
-                        gradients=grads,
-                        params=train_state.params,
-                        actor_param_keys=ACTOR_TRUNK_KEYS,
-                        critic_param_keys=VALUE_TRUNK_KEYS,
-                        shared_param_keys=SHARED_TRUNK_KEYS,
-                    )
                     train_state = train_state.apply_gradients(grads=grads)
-                    loss, loss_aux = total_loss
-                    return train_state, (loss, loss_aux, optimizer_update_metrics)
+                    return train_state, total_loss
 
                 (
                     train_state,
@@ -999,10 +858,8 @@ def make_train(
                 "approx_kl": loss_info[1][4],
                 "clip_frac": loss_info[1][5],
                 "pred_loss": loss_info[1][6],
-                **loss_info[2],
                 **target_stats,
             }
-            metric["layout_gradient"] = layout_gradient_metrics
             rng = update_state[-1]
 
             def eval_layout(eval_env, params, eval_rng):
@@ -1029,7 +886,7 @@ def make_train(
                         done_e[np.newaxis, :],
                         agent_positions[np.newaxis, :],
                     )
-                    hstate_next, pi, value_e = network.apply(params, hstate_e, ac_in)
+                    hstate_next, pi, _ = network.apply(params, hstate_e, ac_in)
                     pi = distrax.Categorical(logits=pi.logits * config["EVAL_KWARGS"]["beta"])
                     sampled_action = pi.sample(seed=_rng_e)[0]
                     greedy_action = jnp.argmax(pi.probs, axis=-1)[0]
@@ -1047,23 +904,11 @@ def make_train(
                     done_next = batchify(done, eval_env.agents, num_actors_eval).squeeze()
                     returns_next = returns_e + reward["agent_0"]
 
-                    reward_batch = batchify(reward, eval_env.agents, num_actors_eval).squeeze()
-                    critic_transition = (value_e[0], reward_batch, done_next)
+                    return (state_next, obs_next, done_next, hstate_next, returns_next, rng_e), None
 
-                    return (state_next, obs_next, done_next, hstate_next, returns_next, rng_e), critic_transition
-
-                runner_state, critic_trajectory = jax.lax.scan(_eval_step, runner_state, None, int(config["EVAL_KWARGS"]["num_steps"]))
+                runner_state, _ = jax.lax.scan(_eval_step, runner_state, None, int(config["EVAL_KWARGS"]["num_steps"]))
                 _, _, _, _, returns, _ = runner_state
-                values_eval, rewards_eval, dones_eval = critic_trajectory
-                # Evaluation always ends at a true terminal state, so there is
-                # no value bootstrap beyond the fixed horizon.
-                final_values = jnp.zeros_like(values_eval[-1])
-                critic_stats = compute_evaluation_critic_statistics(
-                    values_eval, rewards_eval, dones_eval, final_values,
-                    gamma=config["GAMMA"],
-                )
-
-                return returns.mean(), critic_stats
+                return returns.mean()
 
             def eval_layout_xp_direction(eval_env, main_params, bc_params, eval_rng, main_agent_id):
                 """Rolls out `main_params` (recurrent) paired against a human_proxy BC policy.
@@ -1092,7 +937,7 @@ def make_train(
                         main_done_e[np.newaxis, :],
                         agent_positions_e[np.newaxis, :],
                     )
-                    hstate_next, main_pi, main_value = network.apply(main_params, hstate_e, main_ac_in)
+                    hstate_next, main_pi, _ = network.apply(main_params, hstate_e, main_ac_in)
                     main_pi = distrax.Categorical(logits=main_pi.logits * config["EVAL_KWARGS"]["beta"])
                     main_sampled = main_pi.sample(seed=main_rng_e)[0]
                     main_greedy = jnp.argmax(main_pi.probs, axis=-1)[0]
@@ -1114,22 +959,11 @@ def make_train(
 
                     returns_next = returns_e + reward["agent_0"]
 
-                    critic_transition = (main_value[0], reward["agent_0"], done[main_agent_id])
+                    return (state_next, obs_next, done[main_agent_id], hstate_next, returns_next, rng_e), None
 
-
-                    return (state_next, obs_next, done[main_agent_id], hstate_next, returns_next, rng_e), critic_transition
-
-                runner_state, critic_trajectory = jax.lax.scan(_eval_step, runner_state, None, int(config["EVAL_KWARGS"]["num_steps"]))
+                runner_state, _ = jax.lax.scan(_eval_step, runner_state, None, int(config["EVAL_KWARGS"]["num_steps"]))
                 _, _, _, _, returns, _ = runner_state
-                values_eval, rewards_eval, dones_eval = critic_trajectory
-                # XP uses the same fixed terminal horizon as self-play eval.
-                final_values = jnp.zeros_like(values_eval[-1])
-                critic_stats = compute_evaluation_critic_statistics(
-                    values_eval, rewards_eval, dones_eval, final_values,
-                    gamma=config["GAMMA"],
-                )
-
-                return returns.mean(), critic_stats
+                return returns.mean()
 
             def eval_layout_xp(eval_env, main_params, bc_params_stacked, eval_rng):
                 """Cross-play score for one layout: averaged over human_proxy seeds and over
@@ -1138,52 +972,42 @@ def make_train(
                     rng_a, rng_b = jax.random.split(rng_seed)
                     result_main_as_0 = eval_layout_xp_direction(eval_env, main_params, bc_params_seed, rng_a, "agent_0")
                     result_main_as_1 = eval_layout_xp_direction(eval_env, main_params, bc_params_seed, rng_b, "agent_1")
-                    return jax.tree.map(lambda a, b: (a + b) / 2.0, result_main_as_0, result_main_as_1)
+                    return (result_main_as_0 + result_main_as_1) / 2.0
 
                 num_hp_seeds = int(config["EVAL_KWARGS"]["human_proxy_num_seeds"])
                 seed_rngs = jax.random.split(eval_rng, num_hp_seeds)
                 per_seed_results = jax.vmap(_one_seed)(bc_params_stacked, seed_rngs)
-                return jax.tree.map(lambda value: value.mean(), per_seed_results)
+                return per_seed_results.mean()
 
-            metric["representation"] = representation_metrics
 
             if config["ENV_NAME"] == "overcooked" and len(eval_envs) > 0:
                 def _do_eval(_):
                     out = {}
                     base = jax.random.fold_in(rng, update_steps)
                     for i, layout_name in enumerate(EVAL_LAYOUTS_9):
-                        layout_return, critic_stats = eval_layout(
+                        out[f"eval/{layout_name}"] = eval_layout(
                             eval_envs[layout_name],
                             train_state.params,
                             jax.random.fold_in(base, i),
                         )
-                        out[layout_name] = layout_return
-                        out[f"{layout_name}_critic_value_mean"] = critic_stats["value_mean"]
-                        out[f"{layout_name}_critic_target_mean"] = critic_stats["target_mean"]
-                        out[f"{layout_name}_critic_value_rmse"] = jnp.sqrt(critic_stats["value_mse"])
-                        out[f"{layout_name}_critic_td_error_rmse"] = jnp.sqrt(critic_stats["td_error_mse"])
-                    out["mean"] = jnp.mean(jnp.stack([out[n] for n in EVAL_LAYOUTS_9]))
+                    out["eval/mean"] = jnp.mean(jnp.stack([out[f"eval/{n}"] for n in EVAL_LAYOUTS_9]))
                     if eval_xp_enabled:
                         xp_base = jax.random.fold_in(base, 1000)
                         for i, layout_name in enumerate(EVAL_LAYOUTS_9):
-                            xp_return, xp_critic_stats = eval_layout_xp(
+                            out[f"eval_xp/{layout_name}"] = eval_layout_xp(
                                 eval_envs[layout_name],
                                 train_state.params,
                                 human_proxy_params[layout_name],
                                 jax.random.fold_in(xp_base, i),
                             )
-                            out[f"{layout_name}_xp"] = xp_return
-                            out[f"{layout_name}_xp_critic_value_mean"] = xp_critic_stats["value_mean"]
-                            out[f"{layout_name}_xp_critic_target_mean"] = xp_critic_stats["target_mean"]
-                            out[f"{layout_name}_xp_critic_value_rmse"] = jnp.sqrt(xp_critic_stats["value_mse"])
-                            out[f"{layout_name}_xp_critic_td_error_rmse"] = jnp.sqrt(xp_critic_stats["td_error_mse"])
-                        out["mean_xp"] = jnp.mean(jnp.stack([out[f"{n}_xp"] for n in EVAL_LAYOUTS_9]))
+                        out["eval_xp/mean"] = jnp.mean(jnp.stack([out[f"eval_xp/{n}"] for n in EVAL_LAYOUTS_9]))
                     return out
 
                 def _skip_eval(_):
-                    return empty_evaluation_metrics(
-                        EVAL_LAYOUTS_9, eval_xp_enabled,
-                    )
+                    out = {f"eval/{name}": jnp.float32(jnp.nan) for name in (*EVAL_LAYOUTS_9, "mean")}
+                    if eval_xp_enabled:
+                        out.update({f"eval_xp/{name}": jnp.float32(jnp.nan) for name in (*EVAL_LAYOUTS_9, "mean")})
+                    return out
 
                 metric["eval_returns"] = jax.lax.cond(run_eval, _do_eval, _skip_eval, operand=None)
 
@@ -1209,28 +1033,11 @@ def make_train(
                     if not k.startswith(snapshot_prefixes):
                         _accumulate(k, v)
 
-                if "eval_returns" in metric:
-                    if np.isfinite(float(metric["eval_returns"]["mean"])):
-                        eval_last = {
-                            "mean": float(metric["eval_returns"]["mean"]),
-                            **{_ln: float(metric["eval_returns"][_ln]) for _ln in EVAL_LAYOUTS_9},
-                        }
-                        for _ln in EVAL_LAYOUTS_9:
-                            for stat_name in EVAL_CRITIC_STAT_NAMES:
-                                source_key = f"{_ln}_critic_{stat_name}"
-                                eval_last[source_key] = float(
-                                    metric["eval_returns"][source_key]
-                                )
-                        if eval_xp_enabled and np.isfinite(float(metric["eval_returns"]["mean_xp"])):
-                            eval_last["mean_xp"] = float(metric["eval_returns"]["mean_xp"])
-                            for _ln in EVAL_LAYOUTS_9:
-                                eval_last[f"{_ln}_xp"] = float(metric["eval_returns"][f"{_ln}_xp"])
-                                for stat_name in EVAL_CRITIC_STAT_NAMES:
-                                    source_key = f"{_ln}_xp_critic_{stat_name}"
-                                    eval_last[source_key] = float(
-                                        metric["eval_returns"][source_key]
-                                    )
-                        _log_accum["eval_last"] = eval_last
+                eval_returns = metric.get("eval_returns")
+                if eval_returns is not None and np.isfinite(eval_returns["eval/mean"]):
+                    _log_accum["eval_last"] = {
+                        key: float(value) for key, value in eval_returns.items()
+                    }
 
                 if config["ENV_NAME"] == "overcooked":
                     ep_rets = np.array(metric["episode_returns_step"])   # (NUM_STEPS, NUM_ENVS)
@@ -1260,21 +1067,8 @@ def make_train(
                         if k.startswith(snapshot_prefixes):
                             log_dict[k] = float(v)
 
-                    add_evaluation_metrics_to_log_dict(
-                        log_dict,
-                        _log_accum["eval_last"],
-                        EVAL_LAYOUTS_9,
-                        eval_xp_enabled,
-                    )
-
-                    # Expensive diagnostics are evaluated only at this update and
-                    # logged directly rather than averaged across the interval.
-                    for k, v in metric["layout_gradient"].items():
-                        log_dict[k] = float(v)
-
-                    for k, v in metric["representation"].items():
-                        if np.isfinite(float(v)):
-                            log_dict[k] = float(v)
+                    if _log_accum["eval_last"] is not None:
+                        log_dict.update(_log_accum["eval_last"])
 
                     if config["ENV_NAME"] == "overcooked":
                         for name in EVAL_LAYOUTS_9:
@@ -1314,7 +1108,7 @@ def make_train(
                 mid_ckpt_dir = config["MID_CKPT_DIR"]
                 os.makedirs(mid_ckpt_dir, exist_ok=True)
                 mid_ckpt_path = os.path.join(mid_ckpt_dir, "resume_ckpt.pkl")
-                with open(mid_ckpt_path, "wb") as f:
+                with open(mid_ckpt_path + ".tmp", "wb") as f:
                     pickle.dump({
                         'params': params,
                         'opt_state': opt_state_,
@@ -1325,6 +1119,7 @@ def make_train(
                             env_state_, last_obs_, last_done_, hstate_, rng_,
                         ),
                     }, f)
+                os.replace(mid_ckpt_path + ".tmp", mid_ckpt_path)
 
             # Keep periodic checkpoints.
             save_ckpt_interval = LOG_INTERVAL
@@ -1360,24 +1155,9 @@ def make_train(
             init_hstate,
             runner_rng,
         )
-        runner_state, metric = jax.lax.scan(
+        jax.lax.scan(
             _update_step, (runner_state, update_step), jnp.arange(remaining_updates), remaining_updates
         )
-
-        final_runner_state, final_update_count = runner_state
-        final_train_state = final_runner_state[0]
-        return {
-            "sharpness_params": final_train_state.params,
-            "sharpness_batch": collect_final_sharpness_batch(
-                env,
-                network,
-                final_runner_state,
-                final_update_count,
-                config,
-                batchify,
-                unbatchify,
-            ),
-        }
 
     return train
 
@@ -1569,43 +1349,9 @@ def main(config):
         ),
         device=jax.devices()[0],
     )
-    train_output = train_jit(rng, frozen_param_stack, model_params, resume_runner_state)
+    train_jit(rng, frozen_param_stack, model_params, resume_runner_state)
 
     jax.effects_barrier()
-    print("Computing final Keskar sharpness with L-BFGS-B...")
-    sharpness_network = ActorCriticRNN(
-        int(config["ACTION_DIM"]), config=config
-    )
-    sharpness_batch = train_output["sharpness_batch"]
-
-    def sharpness_loss(params):
-        loss, _ = ppo_loss(
-            sharpness_network,
-            params,
-            sharpness_batch.initial_hstate,
-            sharpness_batch,
-            sharpness_batch.advantages,
-            sharpness_batch.targets,
-            jnp.ones_like(sharpness_batch.advantages),
-            config,
-        )
-        return loss
-
-    sharpness_metrics = compute_keskar_sharpness(
-        sharpness_loss,
-        train_output["sharpness_params"],
-        config["SHARPNESS"]["EPSILONS"],
-        maxiter=int(config["SHARPNESS"]["LBFGSB_MAXITER"]),
-    )
-    wandb.log(sharpness_metrics, step=num_updates)
-    print(
-        "Final sharpness: "
-        + ", ".join(
-            f"{key}={value:.6g}"
-            for key, value in sharpness_metrics.items()
-            if key.startswith("sharpness/keskar_")
-        )
-    )
     jax.clear_caches()
     wandb.finish()
 

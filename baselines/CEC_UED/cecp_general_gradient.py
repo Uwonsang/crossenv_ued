@@ -1,20 +1,9 @@
-"""
-CECP: idaac_fcp_general_gradient_cec_pp.py (DCEC + FCP + CEC_PP) plus the CECP
-next-state prediction objective (Zhang et al., github.com/pqz317/cecp). The
-learner is trained with frozen CEC partners (early/middle/final loss-surface
-snapshots of ckpts in FCP_POOL_PATH/{NUM_ENVS}/seed{S}). Only the learner's
-seat enters the RL losses (ego_mask).
+"""Shared-trunk CECP cooperator trained against frozen CEC partners.
 
-The prediction head is attached to the policy (actor) trunk only: it decodes
-the next observation from the actor trunk output and the agent's own action,
-trained with an element-mean MSE weighted by CECP_PRED_COEF (CECP default 1000).
-
-Based on PureJaxRL Implementation of PPO.
-
-Note, this file will only work for MPE environments with homogenous agents (e.g. Simple Spread).
-
+The learner's action-conditioned decoder predicts its next observation.
 """
 import os
+import glob
 import pickle
 import jax
 import jax.numpy as jnp
@@ -35,23 +24,50 @@ from jaxmarl.environments.overcooked.layouts import make_counter_circuit_9x9, ma
 
 import wandb
 import functools
-import glob
 from jax_tqdm import scan_tqdm
 import time
 import yaml
-import flax.core
-import flax.traverse_util
 from algo_utils import make_eval_envs_overcooked, EVAL_LAYOUTS_9, load_human_proxy_params, BCPolicy, get_finetune_checkpoint_path
-# Frozen CEC partners use the shared-trunk CEC (IPPO) network.
-from ippo_fcp_general_gradient import (
-    ActorCriticRNN as CECActorCriticRNN,
-    ScannedRNN as CECScannedRNN,
+
+from gradient_conflict_utils import (
+    compute_layout_gradient_metrics,
+    empty_layout_gradient_metrics,
 )
+from representation_metrics import (
+    compute_optimizer_update_metrics,
+    compute_minibatch_penultimate_metrics,
+    empty_penultimate_metrics,
+    first_epoch_first_minibatch_indices,
+)
+from value_diagnostics import compute_value_diagnostics
 from evaluation_metrics import (
     EVAL_CRITIC_STAT_NAMES,
     add_evaluation_metrics_to_log_dict,
     compute_evaluation_critic_statistics,
     empty_evaluation_metrics,
+)
+from sharpness import (
+    collect_final_sharpness_batch,
+    compute_keskar_sharpness,
+)
+from critic_loss_surface import (
+    build_critic_loss_surface_settings,
+    save_critic_loss_surface_snapshots,
+)
+
+
+# Parameter groups used consistently by gradient diagnostics and norm metrics.
+# Each group contains the shared encoder/RNN, its branch, and its output head.
+ACTOR_TRUNK_KEYS = (
+    "Conv_0", "Conv_1", "Dense_0", "Dense_1", "ScannedRNN_0",
+    "Dense_2", "Dense_3", "Dense_4", "Dense_5", "Dense_6",
+)
+VALUE_TRUNK_KEYS = (
+    "Conv_0", "Conv_1", "Dense_0", "Dense_1", "ScannedRNN_0",
+    "Dense_7", "Dense_8", "Dense_9", "Dense_10", "Dense_11",
+)
+SHARED_TRUNK_KEYS = (
+    "Conv_0", "Conv_1", "Dense_0", "Dense_1", "ScannedRNN_0",
 )
 
 
@@ -68,7 +84,7 @@ def initialize_environment(config):
                 temp_o, temp_s = env.custom_reset(key, layout=sampled_layout_dict, random_reset=False, shuffle_inv_and_pot=False)
                 key, subkey = jax.random.split(key)
                 return (temp_o, temp_s), key
-                
+
             asymm_reset, key = reset_sub_dict(key, make_asymm_advantages_9x9)
             coord_ring_reset, key = reset_sub_dict(key, make_coord_ring_9x9)
             counter_circuit_reset, key = reset_sub_dict(key, make_counter_circuit_9x9)
@@ -113,10 +129,10 @@ def initialize_environment(config):
             res = (state.agent_pos, state.goal_pos, state.other_goal_pos)
             carry = (i+1,)
             return carry, res
-        
+
         carry, res = jax.lax.scan(gen_held_out_toycoop, (0,), jnp.arange(100), 100)
         ho_agent_pos, ho_goal_pos, ho_other_goal_pos = res
-        
+
         # Set the held-out states in the environment
         env.held_out_agent_pos = ho_agent_pos
         env.held_out_goal_pos = ho_goal_pos
@@ -136,7 +152,6 @@ def _is_connected_jax(passable_9x9):
         return passable_9x9.astype(jnp.float32) * jnp.maximum(v, nbr), None
     visited, _ = jax.lax.scan(_spread, visited, None, 18)
     return jnp.sum(visited) == jnp.sum(passable_9x9.astype(jnp.float32))
-
 
 def _classify_layout_jax(maze_map_9x9_ch0):
     """Return layout ID: 0=cramped_room_9, 1=asymm_advantages_9, 2=coord_ring_9,
@@ -164,13 +179,13 @@ class ScannedRNN(nn.Module):
         """Applies the module."""
         lstm_state = carry
         ins, resets = x
-        
+
         # Reset LSTM state on episode boundaries
         lstm_state = jax.tree.map(
             lambda x: jnp.where(resets[:, np.newaxis], jnp.zeros_like(x), x),
             lstm_state
         )
-        
+
         new_lstm_state, y = nn.OptimizedLSTMCell(features=ins.shape[-1])(lstm_state, ins)
         return new_lstm_state, y
 
@@ -181,30 +196,34 @@ class ScannedRNN(nn.Module):
         )
 
 
-class RecurrentFeatureTrunk(nn.Module):
-    """CNN/Dense/RNN feature path used independently by actor and critic."""
-
+class ActorCriticRNN(nn.Module):
+    action_dim: Sequence[int]
     config: Dict
-    role: str
 
     @nn.compact
-    def __call__(self, hidden, obs, dones):
-        time_size, actor_size, _ = obs.shape
+    def __call__(self, hidden, x, pred_actions=None):
+        obs, dones, agent_positions = x
+        batch_size, num_envs, flattened_obs_dim = obs.shape
+
+        # Intermediate feature norms are only materialized during the
+        # diagnostic apply(..., mutable=["intermediates"]) call. Recording
+        # per-sample norms avoids retaining every Conv/Dense activation while
+        # adding no norm-computation overhead to ordinary rollout/update
+        # forwards.
+
         collect_intermediates = (
             not self.is_initializing()
             and self.is_mutable_collection("intermediates")
         )
 
-        def record_feature_norm(layer_name, features):
+        def record_feature_norm(name, features):
             if collect_intermediates:
                 feature_vectors = features.reshape(
-                    (time_size, actor_size, -1)
+                    (batch_size, num_envs, -1)
                 )
                 sample_norms = jnp.linalg.norm(feature_vectors, axis=-1)
                 self.sow(
-                    "intermediates",
-                    f"feature_norm_{self.role}_trunk_{layer_name}",
-                    sample_norms,
+                    "intermediates", f"feature_norm_{name}", sample_norms
                 )
 
         if self.config["CONV_NET"]:
@@ -214,282 +233,132 @@ class RecurrentFeatureTrunk(nn.Module):
                 reshaped_obs = obs.reshape(-1, 5,5,4)
 
             embedding = nn.Conv(
+                # features=64 if "9" in self.config['layout_name'] and self.config["ENV_NAME"] == "overcooked")else 2 * self.config["FC_DIM_SIZE"],
                 features=64,
                 kernel_size=(2, 2),
                 kernel_init=orthogonal(np.sqrt(2)),
                 bias_init=constant(0.0),
-                name="conv_0",
             )(reshaped_obs)
             embedding = nn.relu(embedding)
-            record_feature_norm("conv_0", embedding)
+            record_feature_norm("shared_conv_0", embedding)
 
             embedding = nn.Conv(
+                # features=32 if "9" in self.config['layout_name'] and self.config["ENV_NAME"] == "overcooked") else self.config["FC_DIM_SIZE"],
                 features=32,
                 kernel_size=(2, 2),
                 kernel_init=orthogonal(np.sqrt(2)),
                 bias_init=constant(0.0),
-                name="conv_1",
             )(embedding)
             embedding = nn.relu(embedding)
-            record_feature_norm("conv_1", embedding)
-            embedding = embedding.reshape((time_size, actor_size, -1))
+            record_feature_norm("shared_conv_1", embedding)
+
+            embedding = embedding.reshape((batch_size, num_envs, -1))
         else:
             embedding = obs
 
         embedding = nn.Dense(
-            self.config["FC_DIM_SIZE"] * 2,
-            kernel_init=orthogonal(np.sqrt(2)),
-            bias_init=constant(0.0),
-            name="dense_0",
+            self.config["FC_DIM_SIZE"] * 2, kernel_init=orthogonal(np.sqrt(2)), bias_init=constant(0.0)
         )(embedding)
         embedding = nn.relu(embedding)
-        record_feature_norm("dense_0", embedding)
+        record_feature_norm("shared_dense_0", embedding)
 
         embedding = nn.Dense(
+            # self.config["FC_DIM_SIZE"] * 2 if "9" in self.config['layout_name'] else self.config["FC_DIM_SIZE"],
             self.config["FC_DIM_SIZE"] * 2,
-            kernel_init=orthogonal(np.sqrt(2)),
-            bias_init=constant(0.0),
-            name="dense_1",
+            kernel_init=orthogonal(np.sqrt(2)), bias_init=constant(0.0)
         )(embedding)
         embedding = nn.relu(embedding)
-        record_feature_norm("dense_1", embedding)
+        record_feature_norm("shared_dense_1", embedding)
 
         if self.config["LSTM"]:
-            hidden, embedding = ScannedRNN(name="recurrent")(
-                hidden, (embedding, dones)
-            )
+            rnn_in = (embedding, dones)
+            hidden, embedding = ScannedRNN()(hidden, rnn_in)
         else:
-            embedding = nn.Dense(
-                self.config["GRU_HIDDEN_DIM"],
-                kernel_init=orthogonal(2),
-                bias_init=constant(0.0),
-                name="recurrent_dense",
-            )(embedding)
+            embedding = nn.Dense(self.config["GRU_HIDDEN_DIM"], kernel_init=orthogonal(2), bias_init=constant(0.0))(embedding)
             embedding = nn.relu(embedding)
+        embedding = embedding.reshape((batch_size, num_envs, -1))
+        record_feature_norm("shared_recurrent", embedding)
 
-        embedding = embedding.reshape((time_size, actor_size, -1))
-        record_feature_norm("recurrent", embedding)
-        return hidden, embedding
+        if not self.is_initializing():
+            self.sow("intermediates", "shared_penultimate", embedding)
 
-
-class ActorCriticRNN(nn.Module):
-    action_dim: Sequence[int]
-    config: Dict
-
-    @staticmethod
-    def initialize_carry(batch_size, hidden_size):
-        actor_hidden = ScannedRNN.initialize_carry(batch_size, hidden_size)
-        critic_hidden = ScannedRNN.initialize_carry(batch_size, hidden_size)
-        return actor_hidden, critic_hidden
-
-    @nn.compact
-    def __call__(self, hidden, x, return_auxiliary=False,
-        order_swap=None,
-        detach_order_features=False,
-        pred_actions=None,
-    ):
-        obs, dones, agent_positions = x
-        actor_hidden, critic_hidden = hidden
-
-        collect_intermediates = (
-            not self.is_initializing()
-            and self.is_mutable_collection("intermediates")
+        #########
+        # Actor
+        #########
+        actor_mean = nn.Dense(self.config["GRU_HIDDEN_DIM"] , kernel_init=orthogonal(2), bias_init=constant(0.0))(
+            embedding
         )
-
-        def record_feature_norm(name, features):
-            if collect_intermediates:
-                sample_norms = jnp.linalg.norm(features, axis=-1)
-                self.sow(
-                    "intermediates", f"feature_norm_{name}", sample_norms
-                )
-
-        actor_hidden, actor_embedding = RecurrentFeatureTrunk(
-            config=self.config,
-            role="actor",
-            name="actor_trunk",
-        )(actor_hidden, obs, dones)
-        critic_hidden, critic_embedding = RecurrentFeatureTrunk(
-            config=self.config,
-            role="critic",
-            name="critic_trunk",
-        )(critic_hidden, obs, dones)
-
-        if collect_intermediates:
-            self.sow(
-                "intermediates", "actor_trunk_penultimate", actor_embedding
-            )
-            self.sow(
-                "intermediates", "critic_trunk_penultimate", critic_embedding
-            )
-
-        actor_mean = nn.Dense(
-            self.config["GRU_HIDDEN_DIM"],
-            kernel_init=orthogonal(2),
-            bias_init=constant(0.0),
-            name="actor_hidden_0",
-        )(actor_embedding)
         actor_mean = nn.relu(actor_mean)
         record_feature_norm("actor_hidden_0", actor_mean)
-
-        actor_mean = nn.Dense(
-            self.config["GRU_HIDDEN_DIM"] * 3 // 4,
-            kernel_init=orthogonal(2),
-            bias_init=constant(0.0),
-            name="actor_hidden_1",
-        )(actor_mean)
+        actor_mean = nn.Dense(self.config["GRU_HIDDEN_DIM"] * 3 // 4, kernel_init=orthogonal(2), bias_init=constant(0.0))(
+            actor_mean
+        )
         actor_mean = nn.relu(actor_mean)
         record_feature_norm("actor_hidden_1", actor_mean)
-
         actor_mean = nn.Dense(
-            self.config["GRU_HIDDEN_DIM"] // 2,
-            kernel_init=orthogonal(2),
-            bias_init=constant(0.0),
-            name="actor_hidden_2",
+            self.config["GRU_HIDDEN_DIM"] // 2, kernel_init=orthogonal(2), bias_init=constant(0.0)
         )(actor_mean)
         actor_mean = nn.relu(actor_mean)
         record_feature_norm("actor_hidden_2", actor_mean)
-
         if self.config["ENV_NAME"] == "overcooked":
-            actor_mean = nn.Dense(
-                self.config["GRU_HIDDEN_DIM"] // 4,
-                kernel_init=orthogonal(2),
-                bias_init=constant(0.0),
-                name="actor_hidden_3",
-            )(actor_mean)
-            actor_mean = nn.relu(actor_mean)
+            actor_mean = nn.Dense(self.config["GRU_HIDDEN_DIM"] // 4, kernel_init=orthogonal(2), bias_init=constant(0.0))(
+                actor_mean
+            )
+            actor_mean = nn.relu(actor_mean)  # extra layer 1
             record_feature_norm("actor_hidden_3", actor_mean)
 
-        if collect_intermediates:
+        if not self.is_initializing():
             self.sow("intermediates", "actor_penultimate", actor_mean)
 
-        actor_logits = nn.Dense(
-            self.action_dim,
-            kernel_init=orthogonal(0.01),
-            bias_init=constant(0.0),
-            name="actor_output",
-        )(actor_mean)
-        pi = distrax.Categorical(logits=actor_logits)
-
-        # DAAC auxiliary task: predict the normalized GAE for every action from
-        # policy features. Only the prediction for the sampled action is trained.
-        advantage_predictions = nn.Dense(
-            self.action_dim,
-            kernel_init=orthogonal(1.0),
-            bias_init=constant(0.0),
-            name="advantage_output",
+        actor_mean = nn.Dense(
+            self.action_dim, kernel_init=orthogonal(0.01), bias_init=constant(0.0)
         )(actor_mean)
 
-        # IDAAC temporal-order adversary. Recurrent representations are paired
-        # with the next timestep; pairs crossing episode boundaries are masked
-        # by the loss function.
-        next_actor_mean = jnp.roll(actor_mean, shift=-1, axis=0)
-        if order_swap is None:
-            order_swap = jnp.zeros(actor_mean.shape[:2], dtype=bool)
-        first_features = jnp.where(
-            order_swap[..., None], next_actor_mean, actor_mean
-        )
-        second_features = jnp.where(
-            order_swap[..., None], actor_mean, next_actor_mean
-        )
-        order_features = jnp.concatenate(
-            (first_features, second_features), axis=-1
-        )
-        if detach_order_features:
-            order_features = jax.lax.stop_gradient(order_features)
-        if self.config["IDAAC_USE_NONLINEAR_CLF"]:
-            order_features = nn.Dense(
-                self.config["IDAAC_CLF_HIDDEN_SIZE"],
-                kernel_init=orthogonal(np.sqrt(2)),
-                bias_init=constant(0.0),
-                name="order_classifier_hidden",
-            )(order_features)
-            order_features = nn.relu(order_features)
-        order_logits = nn.Dense(
-            1,
-            kernel_init=orthogonal(1.0),
-            bias_init=constant(0.0),
-            name="order_classifier_output",
-        )(order_features).squeeze(-1)
+        pi = distrax.Categorical(logits=actor_mean)
 
-        critic = nn.Dense(
-            self.config["FC_DIM_SIZE"] * 2,
-            kernel_init=orthogonal(2),
-            bias_init=constant(0.0),
-            name="critic_hidden_0",
-        )(critic_embedding)
+        #########
+        # Critic
+        #########
+        critic = nn.Dense(self.config["FC_DIM_SIZE"]*2, kernel_init=orthogonal(2), bias_init=constant(0.0))(
+            embedding
+        )
         critic = nn.relu(critic)
         record_feature_norm("critic_hidden_0", critic)
-
-        critic = nn.Dense(
-            self.config["FC_DIM_SIZE"],
-            kernel_init=orthogonal(2),
-            bias_init=constant(0.0),
-            name="critic_hidden_1",
-        )(critic)
+        critic = nn.Dense(self.config["FC_DIM_SIZE"], kernel_init=orthogonal(2), bias_init=constant(0.0))(
+            critic
+        )
         critic = nn.relu(critic)
         record_feature_norm("critic_hidden_1", critic)
-
         if self.config["ENV_NAME"] == "overcooked":
-            critic = nn.Dense(
-                self.config["FC_DIM_SIZE"] * 3 // 4,
-                kernel_init=orthogonal(2),
-                bias_init=constant(0.0),
-                name="critic_hidden_2",
-            )(critic)
-            critic = nn.relu(critic)
+            critic = nn.Dense(self.config["FC_DIM_SIZE"] * 3 // 4, kernel_init=orthogonal(2), bias_init=constant(0.0))(
+                critic
+            )
+            critic = nn.relu(critic)  # extra layer 1
             record_feature_norm("critic_hidden_2", critic)
-
-            critic = nn.Dense(
-                self.config["FC_DIM_SIZE"] // 2,
-                kernel_init=orthogonal(2),
-                bias_init=constant(0.0),
-                name="critic_hidden_3",
-            )(critic)
-            critic = nn.relu(critic)
+            critic = nn.Dense(self.config["FC_DIM_SIZE"] // 2, kernel_init=orthogonal(2), bias_init=constant(0.0))(
+                critic
+            )
+            critic = nn.relu(critic)  # extra layer 2
             record_feature_norm("critic_hidden_3", critic)
 
-        if collect_intermediates:
+        if not self.is_initializing():
             self.sow("intermediates", "critic_penultimate", critic)
 
-        critic = nn.Dense(
-            1,
-            kernel_init=orthogonal(1.0),
-            bias_init=constant(0.0),
-            name="critic_output",
-        )(critic)
+        critic = nn.Dense(1, kernel_init=orthogonal(1.0), bias_init=constant(0.0))(
+            critic
+        )
 
-        outputs = ((actor_hidden, critic_hidden), pi, jnp.squeeze(critic, axis=-1))
-
-        # CECP next-state prediction head on the policy trunk only. A
-        # transposed-CNN decoder mirrors the trunk encoder and reconstructs
-        # the next 9x9x26 observation from the actor trunk output and the
-        # agent's own action. Built at init so its parameters exist; at
-        # acting time it is skipped (it has no effect on the policy).
-        if pred_actions is not None or self.is_initializing():
-            if pred_actions is None:
-                pred_actions = jnp.zeros(actor_embedding.shape[:2], dtype=jnp.int32)
-            pred = jnp.concatenate(
-                (actor_embedding, jax.nn.one_hot(pred_actions, self.action_dim)),
-                axis=-1,
-            )
-            # Flax default initializers (lecun_normal kernel, zero bias), as in CECP.
-            pred = nn.Dense(9 * 9 * 32, name="next_state_proj")(pred)
-            pred = pred.reshape(-1, 9, 9, 32)
-            pred = nn.ConvTranspose(
-                features=64, kernel_size=(2, 2), name="next_state_deconv_0",
-            )(pred)
-            pred = nn.relu(pred)
-            pred = nn.ConvTranspose(
-                features=26, kernel_size=(2, 2), name="next_state_deconv_1",
-            )(pred)
-            predicted_next_obs = pred.reshape(actor_embedding.shape[:2] + (-1,))
-            if return_auxiliary and not self.is_initializing():
-                return outputs + (
-                    advantage_predictions, order_logits, predicted_next_obs,
-                )
-
-        if return_auxiliary:
-            return outputs + (advantage_predictions, order_logits)
+        outputs = hidden, pi, jnp.squeeze(critic, axis=-1)
+        if "CECP_PRED_COEF" in self.config and (self.is_initializing() or pred_actions is not None):
+            actions = jnp.zeros(obs.shape[:2], dtype=jnp.int32) if pred_actions is None else pred_actions
+            height, width, channels = self.config["obs_dim"]
+            features = jnp.concatenate((embedding, jax.nn.one_hot(actions, self.action_dim)), axis=-1)
+            pred = nn.Dense(height * width * 32, name="next_state_proj")(features)
+            pred = pred.reshape((-1, height, width, 32))
+            pred = nn.relu(nn.ConvTranspose(64, (2, 2), name="next_state_deconv_0")(pred))
+            pred = nn.ConvTranspose(channels, (2, 2), name="next_state_deconv_1")(pred)
+            if pred_actions is not None:
+                return (*outputs, pred.reshape(obs.shape))
         return outputs
 
 
@@ -507,6 +376,74 @@ class Transition(NamedTuple):
     ego_mask: jnp.ndarray  # 1 for the learner's seat, 0 for the frozen partner's seat
 
 
+def _masked_mean(values, mask):
+    return (values * mask).sum() / jnp.maximum(mask.sum(), 1.0)
+
+
+def ppo_loss(
+    network, params, initial_hstate, traj_batch, advantages, targets,
+    ego_mask, config,
+):
+    """The PPO objective used by both training and final sharpness.
+
+    ego_mask zeroes the frozen partner's seat: those stored actions/log_probs
+    are the learner's samples that were never executed, so RL losses use only
+    the learner's seat.
+    """
+    _, pi, value, prediction = network.apply(
+        params,
+        initial_hstate,
+        (traj_batch.obs, traj_batch.done, traj_batch.agent_positions),
+        pred_actions=traj_batch.action,
+    )
+    log_prob = pi.log_prob(traj_batch.action)
+    value_pred_clipped = traj_batch.value + (
+        value - traj_batch.value
+    ).clip(-config["CLIP_EPS"], config["CLIP_EPS"])
+    value_loss = 0.5 * _masked_mean(
+        jnp.maximum(
+            jnp.square(value - targets),
+            jnp.square(value_pred_clipped - targets),
+        ),
+        ego_mask,
+    )
+
+    adv_mean = _masked_mean(advantages, ego_mask)
+    adv_std = jnp.sqrt(_masked_mean(jnp.square(advantages - adv_mean), ego_mask))
+    advantages = (advantages - adv_mean) / (adv_std + 1e-8)
+    logratio = log_prob - traj_batch.log_prob
+    ratio = jnp.exp(logratio)
+    actor_loss = -_masked_mean(
+        jnp.minimum(
+            ratio * advantages,
+            jnp.clip(
+                ratio, 1.0 - config["CLIP_EPS"], 1.0 + config["CLIP_EPS"]
+            ) * advantages,
+        ),
+        ego_mask,
+    )
+    entropy = _masked_mean(pi.entropy(), ego_mask)
+    approx_kl = _masked_mean((ratio - 1) - logratio, ego_mask)
+    clip_frac = _masked_mean(
+        (jnp.abs(ratio - 1) > config["CLIP_EPS"]).astype(jnp.float32),
+        ego_mask,
+    )
+    total_loss = (
+        actor_loss
+        + config["VF_COEF"] * value_loss
+        - config["ENT_COEF"] * entropy
+    )
+    # Only the learner action was executed in these seats. Exclude resets
+    # and the final timestep, whose successor is outside the minibatch.
+    valid = ego_mask[:-1] * (1.0 - traj_batch.done[1:].astype(jnp.float32))
+    error = jnp.square(prediction[:-1] - traj_batch.obs[1:]).mean(-1)
+    pred_loss = _masked_mean(error, valid)
+    total_loss += config["CECP_PRED_COEF"] * pred_loss
+    return total_loss, (
+        value_loss, actor_loss, entropy, ratio, approx_kl, clip_frac, pred_loss
+    )
+
+
 def batchify(x: dict, agent_list, num_actors):
     x = jnp.stack([x[a] for a in agent_list])
     return x.reshape((num_actors, -1))
@@ -521,15 +458,8 @@ def make_train(
     config, update_step=0, save_info=None, opt_state=None,
     train_state_step=None,
 ):
-    config.setdefault("DAAC_ADV_COEF", 0.25)
-    config.setdefault("DAAC_POLICY_LR", config["LR"])
-    config.setdefault("DAAC_VALUE_LR", config["LR"])
-    config.setdefault("IDAAC_CLF_LR", config["LR"])
-    config.setdefault("IDAAC_ORDER_COEF", 0.001)
-    config.setdefault("IDAAC_USE_NONLINEAR_CLF", False)
-    config.setdefault("IDAAC_CLF_HIDDEN_SIZE", 4)
-    config.setdefault("CECP_PRED_COEF", 1000.0)
     # env = jaxmarl.make(config["ENV_NAME"], **config["ENV_KWARGS"])
+    surface_layout_name = config["ENV_KWARGS"]["layout"]
     env = initialize_environment(config)
 
     config["NUM_ACTORS"] = env.num_agents * config["NUM_ENVS"]
@@ -539,7 +469,6 @@ def make_train(
     # If opt_state is restored from a mid-run checkpoint, the optimizer's own step
     # count already reflects progress, so the manual offset would double-count it.
     resume_update_step = 0 if opt_state is not None else update_step * (config["NUM_MINIBATCHES"] * config["UPDATE_EPOCHS"])
-    remaining_updates = int(config["NUM_UPDATES"]) - update_step
     config["MAX_TRAIN_UPDATES"] = (
         config["MAX_TRAIN_STEPS"] // config["NUM_STEPS"] // config["NUM_ENVS"]
     )
@@ -551,6 +480,16 @@ def make_train(
     )
     config["obs_dim"] = env.observation_space(env.agents[0]).shape
     config["ACTION_DIM"] = env.action_space(env.agents[0]).n
+
+    surface_settings = build_critic_loss_surface_settings(
+        config,
+        algorithm="IPPO",
+        layout=surface_layout_name,
+        actor_trunk_keys=ACTOR_TRUNK_KEYS,
+        value_trunk_keys=VALUE_TRUNK_KEYS,
+        shared_trunk_keys=SHARED_TRUNK_KEYS,
+        value_coordinates="raw",
+    )
 
     obs, state = env.reset(jax.random.PRNGKey(0), params={'random_reset_fn': config['ENV_KWARGS']['random_reset_fn']})
 
@@ -570,20 +509,21 @@ def make_train(
             int(config["EVAL_KWARGS"]["human_proxy_num_seeds"]),
         )
 
-    def linear_schedule(count, initial_lr):
+    def linear_schedule(count):
         frac = (
             1.0
             - ((count + resume_update_step) // (config["NUM_MINIBATCHES"] * config["UPDATE_EPOCHS"]))
             / config["MAX_TRAIN_UPDATES"]
         )
         frac = jnp.maximum(1e-9, frac)
-        return initial_lr * frac
+        return config["LR"] * frac
+
+    remaining_updates = int(config["NUM_UPDATES"]) - update_step
 
     def train(rng, frozen_param_stack, model_params=None, resume_runner_state=None):
         num_partners = jax.tree.leaves(frozen_param_stack)[0].shape[0]
         # INIT NETWORK
         network = ActorCriticRNN(env.action_space(env.agents[0]).n, config=config)
-        partner_network = CECActorCriticRNN(env.action_space(env.agents[0]).n, config=config)
         bc_network = BCPolicy()
         rng, _rng = jax.random.split(rng)
         # get flattened obs dim
@@ -597,46 +537,23 @@ def make_train(
             jnp.zeros((1, config["NUM_ENVS"])),
             jnp.zeros((1, config["NUM_ENVS"], 2, 2)).astype(jnp.int32)
         )
-        init_hstate = ActorCriticRNN.initialize_carry(config["NUM_ENVS"], config["GRU_HIDDEN_DIM"])
+        init_hstate = ScannedRNN.initialize_carry(config["NUM_ENVS"], config["GRU_HIDDEN_DIM"])
         network_params = network.init(_rng, init_hstate, init_x)
         if model_params is not None:
             network_params = model_params
-        def optimizer(learning_rate):
-            if config["ANNEAL_LR"]:
-                schedule = functools.partial(linear_schedule, initial_lr=learning_rate)
-            else:
-                schedule = learning_rate
-            return optax.chain(
+        if config["ANNEAL_LR"]:
+            tx = optax.chain(
                 optax.clip_by_global_norm(config["MAX_GRAD_NORM"]),
-                optax.adam(learning_rate=schedule, eps=1e-5),
+                optax.adam(learning_rate=linear_schedule, eps=1e-5),
             )
-
-        # Each group owns its Adam state and global-norm clipping coefficient.
-        # Consequently a large critic gradient cannot shrink policy updates.
-        param_labels = flax.core.freeze(
-            flax.traverse_util.path_aware_map(
-                lambda path, _: (
-                    "classifier"
-                    if any("order_classifier" in str(key) for key in path)
-                    else (
-                        "value"
-                        if any("critic" in str(key) for key in path)
-                        else "policy"
-                    )
-                ),
-                network_params,
+        else:
+            tx = optax.chain(
+                optax.clip_by_global_norm(config["MAX_GRAD_NORM"]),
+                optax.adam(config["LR"], eps=1e-5),
             )
-        )
-        tx = optax.multi_transform(
-            {
-                "policy": optimizer(config["DAAC_POLICY_LR"]),
-                "value": optimizer(config["DAAC_VALUE_LR"]),
-                "classifier": optimizer(config["IDAAC_CLF_LR"]),
-            },
-            param_labels)
         train_state = TrainState.create(
             apply_fn=network.apply,
-            params=flax.core.freeze(network_params),
+            params=network_params,
             tx=tx,
         )
         if opt_state is not None:
@@ -650,7 +567,9 @@ def make_train(
             rng, _rng = jax.random.split(rng)
             reset_rng = jax.random.split(_rng, config["NUM_ENVS"])
             obsv, env_state = jax.vmap(env.reset, in_axes=(0,))(reset_rng)
-            init_hstate = ActorCriticRNN.initialize_carry(config["NUM_ACTORS"], config["GRU_HIDDEN_DIM"])
+            init_hstate = ScannedRNN.initialize_carry(
+                config["NUM_ACTORS"], config["GRU_HIDDEN_DIM"]
+            )
             rng, runner_rng = jax.random.split(rng)
         else:
             env_state, obsv, restored_done, init_hstate, runner_rng = resume_runner_state
@@ -686,7 +605,7 @@ def make_train(
                 # SELECT ACTION
                 rng, _rng = jax.random.split(rng)
                 obs_batch = batchify(last_obs, env.agents, config["NUM_ACTORS"])
-                agent_positions = {'agent_0': env_state.env_state.agent_pos, 'agent_1': env_state.env_state.agent_pos}  
+                agent_positions = {'agent_0': env_state.env_state.agent_pos, 'agent_1': env_state.env_state.agent_pos}
                 agent_positions = batchify(agent_positions, env.agents, config["NUM_ACTORS"])
                 ac_in = (
                     obs_batch[np.newaxis, :],
@@ -703,7 +622,7 @@ def make_train(
 
                 # FROZEN PARTNER: acts in its seat of each env (per-env seat)
                 rng, _rng = jax.random.split(rng)
-                partner_hstate, partner_pi, _ = partner_network.apply(partner_params, partner_hstate, ac_in)
+                partner_hstate, partner_pi, _ = network.apply(partner_params, partner_hstate, ac_in)
                 partner_action = partner_pi.sample(seed=_rng)
                 partner_env_act = unbatchify(
                     partner_action, env.agents, config["NUM_ENVS"], env.num_agents
@@ -727,7 +646,7 @@ def make_train(
                 shaped_reward = info['shaped_reward']
                 reward_shaping_frac = jnp.maximum(0.0, 1.0 - (update_step / config["NUM_REWARD_SHAPING_STEPS"]))
                 reward = jax.tree.map(lambda x, y: x + y * reward_shaping_frac, reward, shaped_reward)
-                
+
                 # remove shaped rewards
                 del info['shaped_reward']
 
@@ -760,9 +679,7 @@ def make_train(
             partner_idx = jax.random.randint(partner_rng, (), 0, num_partners)
             partner_params = jax.tree.map(lambda x: x[partner_idx], frozen_param_stack)
             partner_is_agent_1 = jax.random.bernoulli(seat_rng, 0.5, (config["NUM_ENVS"],))
-            partner_hstate = CECScannedRNN.initialize_carry(
-                config["NUM_ACTORS"], config["GRU_HIDDEN_DIM"]
-            )
+            partner_hstate = jax.tree.map(jnp.zeros_like, initial_hstate)
             runner_state = (
                 train_state, env_state, obsv, done_batch, hstate, rng, update_steps,
                 partner_params, partner_hstate, partner_is_agent_1,
@@ -811,9 +728,26 @@ def make_train(
 
             advantages, targets, td_errors = _calculate_gae(traj_batch, last_val)
 
+            # ── per-layout gradient conflict ──────────────────────────────
+            _LAYOUT_NAMES = [
+                "cramped_room_9", "asymm_advantages_9", "coord_ring_9",
+                "counter_circuit_9", "forced_coord_9",
+            ]
+            original_params = train_state.params
+
             # per-step layout id, classified pre-step inside _env_step, already tiled to actors
             _actor_layout_full = traj_batch.layout_id  # (NUM_STEPS, NUM_ACTORS)
             _layout_ids_full = _actor_layout_full[:, :config["NUM_ENVS"]]  # (NUM_STEPS, NUM_ENVS)
+
+            target_stats = compute_value_diagnostics(
+                raw_targets=targets,
+                critic_targets=targets,
+                critic_values=traj_batch.value,
+                td_errors=td_errors,
+                rewards=traj_batch.reward,
+                actor_layout_ids=_actor_layout_full,
+                layout_names=_LAYOUT_NAMES,
+            )
 
             run_eval = jnp.logical_or(
                 jnp.logical_or(
@@ -823,183 +757,106 @@ def make_train(
                 jnp.equal(update_steps, update_step),
             )
 
+            layout_gradient_window_steps = int(
+                config["GRAD_CONFLICT_WINDOW_STEPS"]
+            )
+            def _compute_layout_gradient(_):
+                layout_gradient_traj = jax.tree.map(
+                    lambda x: x[:layout_gradient_window_steps],
+                    traj_batch,
+                )
+                return compute_layout_gradient_metrics(
+                    network=network,
+                    original_params=original_params,
+                    initial_hstate=initial_hstate,
+                    traj_batch=layout_gradient_traj,
+                    advantages=advantages[:layout_gradient_window_steps],
+                    value_targets=targets[:layout_gradient_window_steps],
+                    layout_ids_full=(
+                        _layout_ids_full[:layout_gradient_window_steps]
+                    ),
+                    layout_names=_LAYOUT_NAMES,
+                    config=config,
+                    num_agents=env.num_agents,
+                )
+
+            layout_gradient_metrics = jax.lax.cond(
+                run_eval,
+                _compute_layout_gradient,
+                lambda _: empty_layout_gradient_metrics(_LAYOUT_NAMES),
+                operand=None,
+            )
+
+            # Use exactly the actor subset that the first epoch's first PPO
+            # minibatch will consume. Time remains contiguous and each actor's
+            # matching initial recurrent state is preserved.
+            def _compute_representation_metrics(_):
+                first_minibatch_indices = first_epoch_first_minibatch_indices(
+                    rng,
+                    config["NUM_ACTORS"],
+                    config["NUM_MINIBATCHES"],
+                )
+                representation_hstate = jax.tree.map(
+                    lambda h: jnp.take(h, first_minibatch_indices, axis=0),
+                    initial_hstate,
+                )
+                representation_traj = jax.tree.map(
+                    lambda x: jnp.take(x, first_minibatch_indices, axis=1),
+                    traj_batch,
+                )
+                return compute_minibatch_penultimate_metrics(
+                    network,
+                    original_params,
+                    representation_hstate,
+                    (
+                        representation_traj.obs,
+                        representation_traj.done,
+                        representation_traj.agent_positions,
+                    ),
+                )
+
+            representation_metrics = jax.lax.cond(
+                run_eval,
+                _compute_representation_metrics,
+                lambda _: empty_penultimate_metrics(),
+                operand=None,
+            )
+
             # UPDATE NETWORK
             def _update_epoch(update_state, unused):
                 def _update_minbatch(train_state, batch_info):
-                    (
-                        init_hstate, traj_batch, advantages, targets,
-                        order_swap,
-                    ) = batch_info
+                    init_hstate, traj_batch, advantages, targets = batch_info
 
-                    def _order_mask(traj_batch):
-                        not_last = (
-                            jnp.arange(traj_batch.done.shape[0])[:, None]
-                            < traj_batch.done.shape[0] - 1
-                        )
-                        next_is_reset = jnp.roll(
-                            traj_batch.done, shift=-1, axis=0
-                        )
-                        return (not_last & ~next_is_reset).astype(jnp.float32)
-
-                    def _masked_mean(values, mask):
-                        return (values * mask).sum() / jnp.maximum(
-                            mask.sum(), 1.0
-                        )
-
-                    def _loss_fn(
-                        params, init_hstate, traj_batch, gae, targets,
-                        order_swap,
-                    ):
-                        # RERUN NETWORK
-                        (
-                            _, pi, value, advantage_predictions, order_logits,
-                            predicted_next_obs,
-                        ) = network.apply(
+                    def _loss_fn(params, init_hstate, traj_batch, gae, targets):
+                        return ppo_loss(
+                            network,
                             params,
                             jax.tree.map(lambda h: h.squeeze(), init_hstate),
-                            (traj_batch.obs, traj_batch.done, traj_batch.agent_positions),
-                            return_auxiliary=True,
-                            order_swap=order_swap,
-                            pred_actions=traj_batch.action,
-                        )
-                        log_prob = pi.log_prob(traj_batch.action)
-                        # ego_mask zeroes the frozen partner's seat: its stored
-                        # actions/log_probs were never executed.
-                        ego_mask = traj_batch.ego_mask
-
-                        # CALCULATE VALUE LOSS
-                        value_pred_clipped = traj_batch.value + (
-                            value - traj_batch.value
-                        ).clip(-config["CLIP_EPS"], config["CLIP_EPS"])
-                        value_losses = jnp.square(value - targets)
-                        value_losses_clipped = jnp.square(value_pred_clipped - targets)
-                        value_loss = 0.5 * _masked_mean(
-                            jnp.maximum(value_losses, value_losses_clipped),
-                            ego_mask,
-                        )
-
-                        # CALCULATE ACTOR LOSS
-                        logratio = log_prob - traj_batch.log_prob
-                        ratio = jnp.exp(logratio)
-                        gae_mean = _masked_mean(gae, ego_mask)
-                        gae_std = jnp.sqrt(_masked_mean(jnp.square(gae - gae_mean), ego_mask))
-                        gae = (gae - gae_mean) / (gae_std + 1e-8)
-                        predicted_advantage = jnp.take_along_axis(
-                            advantage_predictions,
-                            traj_batch.action[..., None],
-                            axis=-1,
-                        ).squeeze(-1)
-                        advantage_loss = 0.5 * _masked_mean(
-                            jnp.square(
-                                predicted_advantage - jax.lax.stop_gradient(gae)
-                            ),
-                            ego_mask,
-                        )
-                        order_mask = _order_mask(traj_batch)
-                        order_targets = order_swap.astype(jnp.float32)
-                        classifier_loss = _masked_mean(
-                            optax.sigmoid_binary_cross_entropy(
-                                order_logits, order_targets
-                            ),
-                            order_mask,
-                        )
-                        order_loss = _masked_mean(
-                            optax.sigmoid_binary_cross_entropy(
-                                order_logits,
-                                jnp.full_like(order_logits, 0.5),
-                            ),
-                            order_mask,
-                        )
-                        order_accuracy = _masked_mean(
-                            (
-                                (jax.nn.sigmoid(order_logits) >= 0.5)
-                                == order_swap
-                            ).astype(jnp.float32),
-                            order_mask,
-                        )
-                        loss_actor1 = ratio * gae
-                        loss_actor2 = (
-                            jnp.clip(
-                                ratio,
-                                1.0 - config["CLIP_EPS"],
-                                1.0 + config["CLIP_EPS"],
-                            )
-                            * gae
-                        )
-                        loss_actor = -jnp.minimum(loss_actor1, loss_actor2)
-                        loss_actor = _masked_mean(loss_actor, ego_mask)
-                        entropy = _masked_mean(pi.entropy(), ego_mask)
-
-                        # CECP next-state prediction loss: MSE between the
-                        # predicted and true next observation, masked the same
-                        # way as the IDAAC order loss (drops episode-boundary
-                        # pairs) and further restricted to the learner's seat.
-                        next_obs = jnp.roll(traj_batch.obs, shift=-1, axis=0)
-                        pred_loss = _masked_mean(
-                            jnp.square(predicted_next_obs - next_obs).mean(-1),
-                            _order_mask(traj_batch) * ego_mask,
-                        )
-
-                        # debug
-                        approx_kl = _masked_mean((ratio - 1) - logratio, ego_mask)
-                        clip_frac = _masked_mean(
-                            (jnp.abs(ratio - 1) > config["CLIP_EPS"]).astype(jnp.float32),
-                            ego_mask,
-                        )
-
-                        total_loss = (
-                            loss_actor
-                            + config["VF_COEF"] * value_loss
-                            + config["DAAC_ADV_COEF"] * advantage_loss
-                            + config["IDAAC_ORDER_COEF"] * order_loss
-                            + config["CECP_PRED_COEF"] * pred_loss
-                            - config["ENT_COEF"] * entropy
-                        )
-                        return total_loss, (
-                            value_loss, loss_actor, advantage_loss,
-                            order_loss, classifier_loss, order_accuracy,
-                            entropy, ratio, approx_kl, clip_frac, pred_loss,
-                        )
-
-                    def _classifier_loss_fn(
-                        params, init_hstate, traj_batch, order_swap,
-                    ):
-                        *_, order_logits = network.apply(
-                            params,
-                            jax.tree.map(lambda h: h.squeeze(), init_hstate),
-                            (traj_batch.obs, traj_batch.done, traj_batch.agent_positions),
-                            return_auxiliary=True,
-                            order_swap=order_swap,
-                            detach_order_features=True,
-                        )
-                        return _masked_mean(
-                            optax.sigmoid_binary_cross_entropy(
-                                order_logits, order_swap.astype(jnp.float32)
-                            ),
-                            _order_mask(traj_batch),
+                            traj_batch,
+                            gae,
+                            targets,
+                            traj_batch.ego_mask,
+                            config,
                         )
 
                     grad_fn = jax.value_and_grad(_loss_fn, has_aux=True)
                     total_loss, grads = grad_fn(
-                        train_state.params, init_hstate, traj_batch, advantages,
-                        targets, order_swap,
+                        train_state.params, init_hstate, traj_batch, advantages, targets
                     )
-                    classifier_grads = jax.grad(_classifier_loss_fn)(
-                        train_state.params, init_hstate, traj_batch, order_swap
-                    )
-                    grads = jax.tree.map(
-                        lambda main_grad, classifier_grad, label: (
-                            classifier_grad
-                            if label == "classifier"
-                            else main_grad
-                        ),
-                        grads,
-                        classifier_grads,
-                        param_labels,
+
+                    # Match SimBaV2's optimizer-update semantics: measure the
+                    # parameter state used by this minibatch immediately before
+                    # applying its gradient, then average across minibatches.
+                    optimizer_update_metrics = compute_optimizer_update_metrics(
+                        gradients=grads,
+                        params=train_state.params,
+                        actor_param_keys=ACTOR_TRUNK_KEYS,
+                        critic_param_keys=VALUE_TRUNK_KEYS,
+                        shared_param_keys=SHARED_TRUNK_KEYS,
                     )
                     train_state = train_state.apply_gradients(grads=grads)
                     loss, loss_aux = total_loss
-                    return train_state, (loss, loss_aux)
+                    return train_state, (loss, loss_aux, optimizer_update_metrics)
 
                 (
                     train_state,
@@ -1009,22 +866,16 @@ def make_train(
                     targets,
                     rng,
                 ) = update_state
-                rng, permutation_rng, order_rng = jax.random.split(rng, 3)
+                rng, _rng = jax.random.split(rng)
 
                 init_hstate = jax.tree.map(lambda h: jnp.reshape(h, (1, config["NUM_ACTORS"], -1)), init_hstate)
-                order_swap = jax.random.bernoulli(
-                    order_rng, shape=traj_batch.done.shape
-                )
                 batch = (
                     init_hstate,
                     traj_batch,
                     advantages.squeeze(),
                     targets.squeeze(),
-                    order_swap,
                 )
-                permutation = jax.random.permutation(
-                    permutation_rng, config["NUM_ACTORS"]
-                )
+                permutation = jax.random.permutation(_rng, config["NUM_ACTORS"])
 
                 shuffled_batch = jax.tree_util.tree_map(
                     lambda x: jnp.take(x, permutation, axis=1), batch
@@ -1074,20 +925,27 @@ def make_train(
             # larger resumable checkpoint can delay or interrupt finalization.
             if save_info is not None:
                 num_updates_total = save_info["num_updates"]
+
                 def final_save_callback(params):
-                    fp = save_info["filepath"]
-                    prefix = save_info["fcp_prefix"]
-                    appendage = save_info["finetune_appendage"]
-                    rng_key = save_info["rng"]
-                    os.makedirs(fp, exist_ok=True)
-                    ckpt_path = f"{fp}/{prefix}seed{config['SEED']}_ckpt{config['TRAIN_KWARGS']['ckpt_id']}{appendage}_updates{num_updates_total}.pkl"
+                    ckpt_path = save_info["final_ckpt_path"]
+                    os.makedirs(os.path.dirname(ckpt_path), exist_ok=True)
                     with open(ckpt_path, "wb") as f:
-                        pickle.dump({'key': rng_key, 'params': params, 'update_steps': num_updates_total}, f)
+                        pickle.dump({
+                            'key': save_info["rng"],
+                            'params': params,
+                            'update_steps': num_updates_total,
+                        }, f)
                     print(f"Saved final model to {ckpt_path}")
-                    print(f"Finished training for seed {config['SEED']} with ckpt {config['TRAIN_KWARGS']['ckpt_id']}_updates{num_updates_total}")
+                    print(
+                        f"Finished training for seed {config['SEED']} with "
+                        f"ckpt {config['TRAIN_KWARGS']['ckpt_id']}"
+                        f"_updates{num_updates_total}"
+                    )
                     print("--------------------------------")
 
-                is_last_step = jnp.equal(update_steps, num_updates_total - 1)
+                is_last_step = jnp.equal(
+                    update_steps, num_updates_total - 1
+                )
                 jax.lax.cond(
                     is_last_step,
                     lambda _: jax.experimental.io_callback(
@@ -1099,6 +957,17 @@ def make_train(
                     lambda _: None,
                     operand=None,
                 )
+
+            save_critic_loss_surface_snapshots(
+                completed_updates=update_steps + 1,
+                total_updates=config["NUM_UPDATES"],
+                settings=surface_settings,
+                params=train_state.params,
+                initial_hstate=initial_hstate,
+                traj_batch=traj_batch,
+                advantages=advantages,
+                targets=targets,
+            )
 
             metric = traj_batch.info
             metric = jax.tree.map(
@@ -1117,34 +986,33 @@ def make_train(
             episode_done_step = metric["returned_episode"][:, :, 0]             # (NUM_STEPS, NUM_ENVS)
             # Reduce to scalars so scan output stays O(NUM_UPDATES), not O(NUM_UPDATES*NUM_STEPS*...)
             metric = jax.tree.map(lambda x: x.mean(), metric)
-            
-            ratio_0 = loss_info[1][7].at[0,0].get().mean()
+
+            ratio_0 = loss_info[1][3].at[0,0].get().mean()
             loss_info = jax.tree.map(lambda x: x.mean(), loss_info)
             metric["loss"] = {
                 "total_loss": loss_info[0],
                 "value_loss": loss_info[1][0],
                 "actor_loss": loss_info[1][1],
-                "advantage_loss": loss_info[1][2],
-                "order_loss": loss_info[1][3],
-                "order_classifier_loss": loss_info[1][4],
-                "order_classifier_accuracy": loss_info[1][5],
-                "entropy": loss_info[1][6],
-                "ratio": loss_info[1][7],
+                "entropy": loss_info[1][2],
+                "ratio": loss_info[1][3],
                 "ratio_0": ratio_0,
-                "approx_kl": loss_info[1][8],
-                "clip_frac": loss_info[1][9],
-                "pred_loss": loss_info[1][10],
+                "approx_kl": loss_info[1][4],
+                "clip_frac": loss_info[1][5],
+                "pred_loss": loss_info[1][6],
+                **loss_info[2],
+                **target_stats,
             }
+            metric["layout_gradient"] = layout_gradient_metrics
             rng = update_state[-1]
 
             def eval_layout(eval_env, params, eval_rng):
                 num_eval_envs = int(config["EVAL_KWARGS"]["num_envs"])
-                num_actors_eval = eval_env.num_agents * num_eval_envs 
+                num_actors_eval = eval_env.num_agents * num_eval_envs
 
                 eval_rng, reset_rng = jax.random.split(eval_rng)
                 reset_rngs = jax.random.split(reset_rng, num_eval_envs)
                 init_obs, init_state = jax.vmap(eval_env.reset, in_axes=(0,))(reset_rngs)
-                init_hstate = ActorCriticRNN.initialize_carry(num_actors_eval, config["GRU_HIDDEN_DIM"])
+                init_hstate = ScannedRNN.initialize_carry(num_actors_eval, config["GRU_HIDDEN_DIM"])
                 init_done = jnp.zeros((num_actors_eval,), dtype=bool)
                 init_returns = jnp.zeros((num_eval_envs,), dtype=jnp.float32)
                 runner_state = (init_state, init_obs, init_done, init_hstate, init_returns, eval_rng)
@@ -1181,15 +1049,20 @@ def make_train(
 
                     reward_batch = batchify(reward, eval_env.agents, num_actors_eval).squeeze()
                     critic_transition = (value_e[0], reward_batch, done_next)
+
                     return (state_next, obs_next, done_next, hstate_next, returns_next, rng_e), critic_transition
-                
+
                 runner_state, critic_trajectory = jax.lax.scan(_eval_step, runner_state, None, int(config["EVAL_KWARGS"]["num_steps"]))
                 _, _, _, _, returns, _ = runner_state
                 values_eval, rewards_eval, dones_eval = critic_trajectory
+                # Evaluation always ends at a true terminal state, so there is
+                # no value bootstrap beyond the fixed horizon.
+                final_values = jnp.zeros_like(values_eval[-1])
                 critic_stats = compute_evaluation_critic_statistics(
-                    values_eval, rewards_eval, dones_eval,
-                    jnp.zeros_like(values_eval[-1]), gamma=config["GAMMA"],
+                    values_eval, rewards_eval, dones_eval, final_values,
+                    gamma=config["GAMMA"],
                 )
+
                 return returns.mean(), critic_stats
 
             def eval_layout_xp_direction(eval_env, main_params, bc_params, eval_rng, main_agent_id):
@@ -1204,7 +1077,7 @@ def make_train(
                 eval_rng, reset_rng = jax.random.split(eval_rng)
                 reset_rngs = jax.random.split(reset_rng, num_eval_envs)
                 init_obs, init_state = jax.vmap(eval_env.reset, in_axes=(0,))(reset_rngs)
-                init_hstate = ActorCriticRNN.initialize_carry(num_eval_envs, config["GRU_HIDDEN_DIM"])
+                init_hstate = ScannedRNN.initialize_carry(num_eval_envs, config["GRU_HIDDEN_DIM"])
                 init_done = jnp.zeros((num_eval_envs,), dtype=bool)
                 init_returns = jnp.zeros((num_eval_envs,), dtype=jnp.float32)
                 runner_state = (init_state, init_obs, init_done, init_hstate, init_returns, eval_rng)
@@ -1241,18 +1114,21 @@ def make_train(
 
                     returns_next = returns_e + reward["agent_0"]
 
-                    critic_transition = (
-                        main_value[0], reward["agent_0"], done[main_agent_id],
-                    )
+                    critic_transition = (main_value[0], reward["agent_0"], done[main_agent_id])
+
+
                     return (state_next, obs_next, done[main_agent_id], hstate_next, returns_next, rng_e), critic_transition
 
                 runner_state, critic_trajectory = jax.lax.scan(_eval_step, runner_state, None, int(config["EVAL_KWARGS"]["num_steps"]))
                 _, _, _, _, returns, _ = runner_state
                 values_eval, rewards_eval, dones_eval = critic_trajectory
+                # XP uses the same fixed terminal horizon as self-play eval.
+                final_values = jnp.zeros_like(values_eval[-1])
                 critic_stats = compute_evaluation_critic_statistics(
-                    values_eval, rewards_eval, dones_eval,
-                    jnp.zeros_like(values_eval[-1]), gamma=config["GAMMA"],
+                    values_eval, rewards_eval, dones_eval, final_values,
+                    gamma=config["GAMMA"],
                 )
+
                 return returns.mean(), critic_stats
 
             def eval_layout_xp(eval_env, main_params, bc_params_stacked, eval_rng):
@@ -1269,6 +1145,8 @@ def make_train(
                 per_seed_results = jax.vmap(_one_seed)(bc_params_stacked, seed_rngs)
                 return jax.tree.map(lambda value: value.mean(), per_seed_results)
 
+            metric["representation"] = representation_metrics
+
             if config["ENV_NAME"] == "overcooked" and len(eval_envs) > 0:
                 def _do_eval(_):
                     out = {}
@@ -1280,12 +1158,10 @@ def make_train(
                             jax.random.fold_in(base, i),
                         )
                         out[layout_name] = layout_return
-                        for stat_name in EVAL_CRITIC_STAT_NAMES:
-                            source_name = stat_name.replace("rmse", "mse")
-                            value = critic_stats[source_name]
-                            out[f"{layout_name}_critic_{stat_name}"] = (
-                                jnp.sqrt(value) if stat_name.endswith("rmse") else value
-                            )
+                        out[f"{layout_name}_critic_value_mean"] = critic_stats["value_mean"]
+                        out[f"{layout_name}_critic_target_mean"] = critic_stats["target_mean"]
+                        out[f"{layout_name}_critic_value_rmse"] = jnp.sqrt(critic_stats["value_mse"])
+                        out[f"{layout_name}_critic_td_error_rmse"] = jnp.sqrt(critic_stats["td_error_mse"])
                     out["mean"] = jnp.mean(jnp.stack([out[n] for n in EVAL_LAYOUTS_9]))
                     if eval_xp_enabled:
                         xp_base = jax.random.fold_in(base, 1000)
@@ -1297,12 +1173,10 @@ def make_train(
                                 jax.random.fold_in(xp_base, i),
                             )
                             out[f"{layout_name}_xp"] = xp_return
-                            for stat_name in EVAL_CRITIC_STAT_NAMES:
-                                source_name = stat_name.replace("rmse", "mse")
-                                value = xp_critic_stats[source_name]
-                                out[f"{layout_name}_xp_critic_{stat_name}"] = (
-                                    jnp.sqrt(value) if stat_name.endswith("rmse") else value
-                                )
+                            out[f"{layout_name}_xp_critic_value_mean"] = xp_critic_stats["value_mean"]
+                            out[f"{layout_name}_xp_critic_target_mean"] = xp_critic_stats["target_mean"]
+                            out[f"{layout_name}_xp_critic_value_rmse"] = jnp.sqrt(xp_critic_stats["value_mse"])
+                            out[f"{layout_name}_xp_critic_td_error_rmse"] = jnp.sqrt(xp_critic_stats["td_error_mse"])
                         out["mean_xp"] = jnp.mean(jnp.stack([out[f"{n}_xp"] for n in EVAL_LAYOUTS_9]))
                     return out
 
@@ -1315,7 +1189,12 @@ def make_train(
 
             def callback(metric):
                 step = int(metric["update_steps"])
-
+                snapshot_prefixes = (
+                    "target_raw/",
+                    "target_popart/",
+                    "critic/",
+                    "td_error/",
+                )
                 # Average finite scalar training metrics over the interval.
                 def _accumulate(key, value):
                     value = float(value)
@@ -1327,7 +1206,8 @@ def make_train(
 
                 _accumulate("returns", metric["returns"])
                 for k, v in metric["loss"].items():
-                    _accumulate(k, v)
+                    if not k.startswith(snapshot_prefixes):
+                        _accumulate(k, v)
 
                 if "eval_returns" in metric:
                     if np.isfinite(float(metric["eval_returns"]["mean"])):
@@ -1338,14 +1218,18 @@ def make_train(
                         for _ln in EVAL_LAYOUTS_9:
                             for stat_name in EVAL_CRITIC_STAT_NAMES:
                                 source_key = f"{_ln}_critic_{stat_name}"
-                                eval_last[source_key] = float(metric["eval_returns"][source_key])
+                                eval_last[source_key] = float(
+                                    metric["eval_returns"][source_key]
+                                )
                         if eval_xp_enabled and np.isfinite(float(metric["eval_returns"]["mean_xp"])):
                             eval_last["mean_xp"] = float(metric["eval_returns"]["mean_xp"])
                             for _ln in EVAL_LAYOUTS_9:
                                 eval_last[f"{_ln}_xp"] = float(metric["eval_returns"][f"{_ln}_xp"])
                                 for stat_name in EVAL_CRITIC_STAT_NAMES:
                                     source_key = f"{_ln}_xp_critic_{stat_name}"
-                                    eval_last[source_key] = float(metric["eval_returns"][source_key])
+                                    eval_last[source_key] = float(
+                                        metric["eval_returns"][source_key]
+                                    )
                         _log_accum["eval_last"] = eval_last
 
                 if config["ENV_NAME"] == "overcooked":
@@ -1370,10 +1254,27 @@ def make_train(
                         cnt = _log_accum["count"][k]
                         log_dict[k] = s / cnt if cnt > 0 else float("nan")
 
+                    # Target/critic/TD statistics are snapshots from this
+                    # logging update, for both total and per-layout metrics.
+                    for k, v in metric["loss"].items():
+                        if k.startswith(snapshot_prefixes):
+                            log_dict[k] = float(v)
+
                     add_evaluation_metrics_to_log_dict(
-                        log_dict, _log_accum["eval_last"],
-                        EVAL_LAYOUTS_9, eval_xp_enabled,
+                        log_dict,
+                        _log_accum["eval_last"],
+                        EVAL_LAYOUTS_9,
+                        eval_xp_enabled,
                     )
+
+                    # Expensive diagnostics are evaluated only at this update and
+                    # logged directly rather than averaged across the interval.
+                    for k, v in metric["layout_gradient"].items():
+                        log_dict[k] = float(v)
+
+                    for k, v in metric["representation"].items():
+                        if np.isfinite(float(v)):
+                            log_dict[k] = float(v)
 
                     if config["ENV_NAME"] == "overcooked":
                         for name in EVAL_LAYOUTS_9:
@@ -1462,10 +1363,23 @@ def make_train(
         runner_state, metric = jax.lax.scan(
             _update_step, (runner_state, update_step), jnp.arange(remaining_updates), remaining_updates
         )
-        return {"runner_state": runner_state}
+
+        final_runner_state, final_update_count = runner_state
+        final_train_state = final_runner_state[0]
+        return {
+            "sharpness_params": final_train_state.params,
+            "sharpness_batch": collect_final_sharpness_batch(
+                env,
+                network,
+                final_runner_state,
+                final_update_count,
+                config,
+                batchify,
+                unbatchify,
+            ),
+        }
 
     return train
-
 
 def load_fcp_pool(config):
     """Stack frozen CEC partners (same NUM_ENVS): early/middle/final snapshots per seed."""
@@ -1492,7 +1406,8 @@ def load_fcp_pool(config):
 @hydra.main(version_base=None, config_path="config", config_name="ippo_overcooked_CEC_gradient")
 def main(config):
     config = OmegaConf.to_container(config)
-    config["model_name"] = "CEC_IDAAC_FCP_CEC_PP_CECP"
+    config.setdefault("CECP_PRED_COEF", 1000.0)
+    config["model_name"] = "CECP_shared"
     config.setdefault("FCP_POOL_PATH", "/app/nas/models/ICRL/CEC")
     frozen_param_stack = load_fcp_pool(config)  # fail fast before wandb/compile
     xpid = (
@@ -1515,24 +1430,13 @@ def main(config):
         fcp_prefix = ""
         finetune_appendage = "_improved"
 
-    # IDAAC uses separate optimizers. Set their defaults only after reducing
-    # the base fine-tuning LR so all three groups receive the intended 10x cut.
-    config.setdefault("DAAC_ADV_COEF", 0.25)
-    config.setdefault("DAAC_POLICY_LR", config["LR"])
-    config.setdefault("DAAC_VALUE_LR", config["LR"])
-    config.setdefault("IDAAC_ORDER_COEF", 0.001)
-    config.setdefault("IDAAC_CLF_LR", config["LR"])
-    config.setdefault("IDAAC_USE_NONLINEAR_CLF", False)
-    config.setdefault("IDAAC_CLF_HIDDEN_SIZE", 4)
-    config.setdefault("CECP_PRED_COEF", 1000.0)
-
     if config['ENV_KWARGS']['partial_obs']:
         finetune_appendage += "_partial_obs"
     if not config['LSTM']:
         finetune_appendage += "_no_lstm"
     if config['ENV_KWARGS']['incentivize_strat'] != 2:
         finetune_appendage += f"_incentivize_strat_{config['ENV_KWARGS']['incentivize_strat']}"
-    
+
     if config["WANDB_MODE"] == "online":
         with open("private.yaml") as f:
             private_info = yaml.load(f, Loader=yaml.FullLoader)
@@ -1544,12 +1448,12 @@ def main(config):
     if config['TRAIN_KWARGS']['finetune']:
         filepath = os.path.join(
             "ckpts",
-            "cecp_finetune",
+            "cecp_shared_finetune",
             config['ENV_KWARGS']['layout'],
             active_xpid,
         )
     else:
-        filepath_base = f"ckpts/cecp/{config['ENV_NAME']}"
+        filepath_base = f"ckpts/cecp_shared/{config['ENV_NAME']}"
         if config["ENV_NAME"] == "overcooked":
             filepath_base += f"/{config['ENV_KWARGS']['layout']}"
         filepath_base += f"/ik{config['ENV_KWARGS']['random_reset']}/{config['ENV_KWARGS']['random_reset_fn']}"
@@ -1561,6 +1465,8 @@ def main(config):
     mid_ckpt_path = os.path.join(config['MID_CKPT_DIR'], "resume_ckpt.pkl")
     _has_mid_ckpt = bool(resume_xpid) and os.path.exists(mid_ckpt_path)
     wandb_resume_id = None
+    resume_runner_state = None
+    resume_train_state_step = None
     if _has_mid_ckpt:
         with open(mid_ckpt_path, "rb") as f:
             _peek = pickle.load(f)
@@ -1579,20 +1485,34 @@ def main(config):
         wandb.init(
             entity=config["ENTITY"],
             project=config["PROJECT"],
-            tags=["IDAAC", "RNN", "CEC", "FCP", "CEC_PP", "CECP"],
+            tags=["IPPO", "RNN", "CEC", "FCP", "CECP"],
             config=config,
             mode=config["WANDB_MODE"],
-            name=f"CECP_{layout_name}_seed{config['SEED']}"
+            name=f"CECP_shared_{layout_name}_seed{config['SEED']}"
         )
 
+    num_updates = int(
+        config["TOTAL_TIMESTEPS"] // config["NUM_STEPS"] // config["NUM_ENVS"]
+    )
+    final_ckpt_path = os.path.join(
+        filepath,
+        f"{fcp_prefix}seed{config['SEED']}_ckpt"
+        f"{config['TRAIN_KWARGS']['ckpt_id']}{finetune_appendage}"
+        f"_updates{num_updates}.pkl",
+    )
+    legacy_final_ckpt_path = os.path.join(
+        filepath,
+        f"{fcp_prefix}seed{config['SEED']}_ckpt"
+        f"{config['TRAIN_KWARGS']['ckpt_id']}{finetune_appendage}.pkl",
+    )
     if not config['TRAIN_KWARGS']['overwrite_ckpt']:
-        # check if ckpt exists
-        if os.path.exists(f"{filepath}/{fcp_prefix}seed{config['SEED']}_ckpt{config['TRAIN_KWARGS']['ckpt_id']}{finetune_appendage}.pkl"):
+        if (
+            os.path.exists(final_ckpt_path)
+            or os.path.exists(legacy_final_ckpt_path)
+        ):
             print(f"Checkpoint {config['TRAIN_KWARGS']['ckpt_id']} already exists, exiting")
             exit(0)
 
-    resume_runner_state = None
-    resume_train_state_step = None
     if _has_mid_ckpt:
         print(f"Found mid-run checkpoint: {mid_ckpt_path}")
         model_params = _peek['params']
@@ -1618,7 +1538,7 @@ def main(config):
             config['TRAIN_KWARGS']['finetune_checkpoint_root'],
             seed,
         )
-        print(f"Loading CEC-IDAAC checkpoint for finetuning: {finetune_checkpoint}")
+        print(f"Loading CEC-IPPO checkpoint for finetuning: {finetune_checkpoint}")
         with open(finetune_checkpoint, "rb") as f:
             previous_ckpt = pickle.load(f)
             model_params = previous_ckpt['params']
@@ -1632,13 +1552,13 @@ def main(config):
         final_update_step = 0
         rng = jax.random.PRNGKey(config["SEED"])
 
-    num_updates = int(config["TOTAL_TIMESTEPS"] // config["NUM_STEPS"] // config["NUM_ENVS"])
     save_info = {
         "filepath": filepath,
         "fcp_prefix": fcp_prefix,
         "finetune_appendage": finetune_appendage,
         "rng": rng,
         "num_updates": num_updates,
+        "final_ckpt_path": final_ckpt_path,
     }
 
     print(f"Starting from update step {final_update_step}")
@@ -1649,11 +1569,46 @@ def main(config):
         ),
         device=jax.devices()[0],
     )
-    train_jit(rng, frozen_param_stack, model_params, resume_runner_state)
+    train_output = train_jit(rng, frozen_param_stack, model_params, resume_runner_state)
 
     jax.effects_barrier()
+    print("Computing final Keskar sharpness with L-BFGS-B...")
+    sharpness_network = ActorCriticRNN(
+        int(config["ACTION_DIM"]), config=config
+    )
+    sharpness_batch = train_output["sharpness_batch"]
+
+    def sharpness_loss(params):
+        loss, _ = ppo_loss(
+            sharpness_network,
+            params,
+            sharpness_batch.initial_hstate,
+            sharpness_batch,
+            sharpness_batch.advantages,
+            sharpness_batch.targets,
+            jnp.ones_like(sharpness_batch.advantages),
+            config,
+        )
+        return loss
+
+    sharpness_metrics = compute_keskar_sharpness(
+        sharpness_loss,
+        train_output["sharpness_params"],
+        config["SHARPNESS"]["EPSILONS"],
+        maxiter=int(config["SHARPNESS"]["LBFGSB_MAXITER"]),
+    )
+    wandb.log(sharpness_metrics, step=num_updates)
+    print(
+        "Final sharpness: "
+        + ", ".join(
+            f"{key}={value:.6g}"
+            for key, value in sharpness_metrics.items()
+            if key.startswith("sharpness/keskar_")
+        )
+    )
     jax.clear_caches()
     wandb.finish()
+
 
 if __name__ == "__main__":
     main()

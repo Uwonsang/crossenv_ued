@@ -187,6 +187,7 @@ def main(config):
         "CEC_POP_ART_TEST",
     }
     rnn_model_names = {
+        "cecp_shared",
         "CEC",
         "CEC_ADV",
         "CEC_FCP",
@@ -223,13 +224,13 @@ def main(config):
     }
     scalable_model_names = {
         "CEC", "CEC_IDAAC", "CEC_IDAAC_small", "CEC_DAAC", "CEC_decouple", "CEC_ADV",
-        "dcecp", "idaac_fcp_cec_pp", *stiffness_model_dirs,
+        "cecp_shared", "cecp", "dcecp", "idaac_fcp_cec_pp", *stiffness_model_dirs,
     }
     finetune_model_names = {"CEC_Finetune", "CEC_IDAAC_Finetune"}
     # DAAC/decouple checkpoints share the IDAAC actor parameter names.
     idaac_model_names = {
         "CEC_IDAAC", "CEC_IDAAC_Finetune", "CEC_DAAC", "CEC_decouple",
-        "CEC_IDAAC_FCP", "dcecp", "idaac_fcp_cec_pp",
+        "CEC_IDAAC_FCP", "cecp", "dcecp", "idaac_fcp_cec_pp",
         "CEC_IDAAC_stiffness_300m", "CEC_IDAAC_stiffness_1b",
     }
     if config.get("OUTPUT_DIR"):

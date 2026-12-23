@@ -372,7 +372,7 @@ def plot_overall_line(
         ),
     )
 
-    fig, ax = plt.subplots(figsize=(9.0, 6.5))
+    fig, ax = plt.subplots(figsize=(9.0, 9.0 / 1.62))
     for label, algorithm_keys, color, marker in families:
         family = overall.reindex(algorithm_keys)
         means = family["mean_reward"].to_numpy(dtype=float)
@@ -386,20 +386,21 @@ def plot_overall_line(
             markersize=9,
             linewidth=2.8,
         )
-        # Standard error across seeds as a shaded band.
+        # Standard error of the mean across seeds as a shaded band.
         ax.fill_between(
             x, means - sems, means + sems, color=color, alpha=0.2, linewidth=0,
         )
 
     ax.set_xticks(x)
     ax.set_xticklabels(["8K", "16K", "32K", "65K"])
-    ax.set_xlabel("Batch Size")
-    ax.set_ylabel("XP Reward")
+    ax.tick_params(axis="both", labelsize=22)
+    ax.set_xlabel("Batch Size", fontsize=24)
+    ax.set_ylabel("XP Reward", fontsize=24)
     ax.grid(alpha=0.25)
     ax.set_axisbelow(True)
-    ax.legend(frameon=False)
+    ax.legend(loc="upper left", frameon=False, fontsize=20)
     fig.tight_layout()
-    fig.savefig(out_path, bbox_inches="tight")
+    fig.savefig(out_path)
     plt.close(fig)
 
 

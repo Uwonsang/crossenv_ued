@@ -172,6 +172,7 @@ cython_debug/
 
 outputs/
 outputs/*
+/output/
 ckpts/*
 baselines/CEC_UED/VAE/dataset/*
 multirun/*

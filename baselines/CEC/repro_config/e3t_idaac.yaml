@@ -1,0 +1,12 @@
+defaults:
+  - e3t_final_baseline
+  - _self_
+
+NUM_ENVS: 32
+E3T_MOA: true
+E3T_OUTPUT_DIR: null
+DAAC_ADV_COEF: 0.25
+IDAAC_ORDER_COEF: 0.001
+IDAAC_USE_NONLINEAR_CLF: false
+IDAAC_CLF_HIDDEN_SIZE: 4
+model_name: e3t_idaac

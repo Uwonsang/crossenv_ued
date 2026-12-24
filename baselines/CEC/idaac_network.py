@@ -1,4 +1,4 @@
-"""IDAAC ego architecture from idaac_fcp_general_gradient."""
+"""Shared IDAAC network for single-layout FCP and E3T (optional partner prediction)."""
 import functools
 from typing import Dict, Sequence
 
@@ -138,6 +138,15 @@ class ActorCriticRNN(nn.Module):
             name="critic_trunk",
         )(critic_hidden, obs, dones)
 
+        if self.config.get("E3T_MOA", False):
+            prediction = actor_embedding
+            for i in range(4):
+                prediction = nn.Dense(64, kernel_init=orthogonal(np.sqrt(2)), name=f"moa_{i}")(prediction)
+                prediction = nn.tanh(prediction) if i == 3 else nn.leaky_relu(prediction)
+            prediction = nn.Dense(self.action_dim, kernel_init=orthogonal(np.sqrt(2)), name="moa_output")(prediction)
+            prediction /= jnp.sqrt(jnp.sum(prediction**2, axis=-1, keepdims=True) + 1e-10)
+            actor_embedding = jnp.concatenate([actor_embedding, prediction], axis=-1)
+
         actor_mean = nn.Dense(
             self.config["GRU_HIDDEN_DIM"],
             kernel_init=orthogonal(2),
@@ -262,5 +271,7 @@ class ActorCriticRNN(nn.Module):
 
         outputs = ((actor_hidden, critic_hidden), pi, jnp.squeeze(critic, axis=-1))
         if return_auxiliary:
+            if self.config.get("E3T_MOA", False):
+                outputs += (distrax.Categorical(logits=prediction),)
             return outputs + (advantage_predictions, order_logits)
         return outputs

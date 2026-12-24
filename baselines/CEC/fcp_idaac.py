@@ -11,7 +11,7 @@ from omegaconf import OmegaConf
 from jaxmarl.wrappers.baselines import LogWrapper
 
 import wandb
-from baselines.CEC.fcp_idaac_network import ActorCriticRNN as IDAACEgo
+from baselines.CEC.idaac_network import ActorCriticRNN as IDAACEgo
 from jax_tqdm import scan_tqdm
 from pathlib import Path
 

@@ -1,6 +1,7 @@
 """Compare a single-layout IDAAC ego and FCP ego against the same frozen FCP runs."""
 import argparse
 import csv
+from itertools import combinations
 import pickle
 import sys
 from pathlib import Path
@@ -11,7 +12,7 @@ import jaxmarl
 from omegaconf import OmegaConf
 
 from baselines.CEC.fcp_general import ActorCriticRNN, ScannedRNN, overcooked_layouts
-from baselines.CEC.fcp_idaac_network import ActorCriticRNN as IDAACEgo
+from baselines.CEC.idaac_network import ActorCriticRNN as IDAACEgo
 
 
 def load_params(path):
@@ -19,10 +20,10 @@ def load_params(path):
         return pickle.load(stream)["params"]
 
 
-def evaluator(config, env, idaac, episodes):
+def evaluator(config, env, idaac, episodes, partner_idaac=False):
     actions = env.action_space("agent_0").n
     ego = (IDAACEgo if idaac else ActorCriticRNN)(actions, config=config)
-    partner = ActorCriticRNN(actions, config=config)
+    partner = (IDAACEgo if partner_idaac else ActorCriticRNN)(actions, config=config)
     hidden_size = config["GRU_HIDDEN_DIM"]
     done = jnp.zeros((1, episodes), bool)
 
@@ -31,7 +32,7 @@ def evaluator(config, env, idaac, episodes):
         key, reset_key = jax.random.split(key)
         obs, state = jax.vmap(env.reset)(jax.random.split(reset_key, episodes))
         h = (IDAACEgo if idaac else ScannedRNN).initialize_carry(episodes, hidden_size)
-        p = ScannedRNN.initialize_carry(episodes, hidden_size)
+        p = (IDAACEgo if partner_idaac else ScannedRNN).initialize_carry(episodes, hidden_size)
 
         def step(carry, _):
             obs, state, h, p, key, active = carry
@@ -59,7 +60,10 @@ def main():
     parser.add_argument("--layout", default="cramped_room_9")
     parser.add_argument("--models", type=Path, default=Path("/mnt/nas/wonsang/crossenv_ued/models/ICRL"))
     parser.add_argument("--ego-seed", type=int, default=0)
-    parser.add_argument("--idaac", type=Path, required=True)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--idaac", type=Path)
+    mode.add_argument("--idaac-population", type=Path,
+                      help="Root containing <layout>/seedN final checkpoints. Compare within-method XP for seeds 0,1,2.")
     parser.add_argument("--baseline", type=Path)
     parser.add_argument("--partner-seeds", nargs="+", type=int, default=list(range(6)))
     parser.add_argument("--episodes", type=int, default=32)
@@ -77,7 +81,26 @@ def main():
     def fcp_path(seed):
         return args.models / "FCP" / args.layout / f"seed{seed}" / f"fcp_seed{seed}_best.pkl"
 
-    fcp = load_params(args.baseline or (fcp_path(args.ego_seed).parent / f"seed{args.ego_seed}_ckpt0_fcp_improved_updates366210.pkl"))
+    def final_path(root, seed):
+        return root / args.layout / f"seed{seed}" / f"seed{seed}_ckpt0_fcp_improved_updates366210.pkl"
+
+    if args.idaac_population:
+        writer = csv.writer(sys.stdout)
+        writer.writerow(["layout", "agent_0_seed", "agent_1_seed", "fcp_fcp", "idaac_idaac", "delta"])
+        fcp_pool = [load_params(final_path(args.models / "FCP", i)) for i in range(3)]
+        idaac_pool = [load_params(final_path(args.idaac_population, i)) for i in range(3)]
+        baseline_eval = evaluator(config, env, False, args.episodes)
+        idaac_eval = evaluator(config, env, True, args.episodes, partner_idaac=True)
+        for pair_id, (i, j) in enumerate(combinations(range(3), 2)):
+            for seat in range(2):
+                key = jax.random.fold_in(jax.random.PRNGKey(args.eval_seed), 2 * pair_id + seat)
+                baseline = float(baseline_eval(fcp_pool[i], fcp_pool[j], seat, key))
+                score = float(idaac_eval(idaac_pool[i], idaac_pool[j], seat, key))
+                first, second = (i, j) if seat == 0 else (j, i)
+                writer.writerow([args.layout, first, second, baseline, score, score - baseline])
+        return
+
+    fcp = load_params(args.baseline or final_path(args.models / "FCP", args.ego_seed))
     idaac = load_params(args.idaac)
     evaluate_fcp, evaluate_idaac = (evaluator(config, env, flag, args.episodes) for flag in (False, True))
     writer = csv.writer(sys.stdout)

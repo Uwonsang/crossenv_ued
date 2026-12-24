@@ -10,3 +10,7 @@ IDAAC_ORDER_COEF: 0.001
 IDAAC_USE_NONLINEAR_CLF: false
 IDAAC_CLF_HIDDEN_SIZE: 4
 FCP_filepath: /mnt/nas/wonsang/crossenv_ued/models/ICRL/IPPO
+
+# Completed updates between saves. null = 1%, 0 = disabled.
+SAVE_INTERVAL: null
+RESUME: true

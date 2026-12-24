@@ -1,6 +1,7 @@
 """Single-layout E3T with IDAAC auxiliary losses on the untempered seat."""
 import distrax
 import pickle
+from baselines.CEC.idaac_checkpoint import RollingCheckpoint
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -19,7 +20,8 @@ from pathlib import Path
 from baselines.CEC.e3t import Transition, batchify, initialize_environment, unbatchify
 
 
-def make_train(config, update_step=0):
+def make_train(config, update_step=0, checkpoint=None):
+    start = checkpoint.start if checkpoint else 0
     env = initialize_environment(config)
 
     config["NUM_ACTORS"] = env.num_agents * config["NUM_ENVS"]
@@ -51,7 +53,7 @@ def make_train(config, update_step=0):
         frac = jnp.maximum(1e-9, frac)
         return config["LR"] * frac
 
-    def train(rng, model_params=None, update_step=0):
+    def train(rng, model_params=None, update_step=0, resume=None):
         initialize_carry = IDAACEgo.initialize_carry
         network = IDAACEgo(env.action_space(env.agents[0]).n, config=config)
         rng, _rng = jax.random.split(rng)
@@ -103,7 +105,7 @@ def make_train(config, update_step=0):
         init_hstate = initialize_carry(config["NUM_ACTORS"], config["GRU_HIDDEN_DIM"])
 
         # TRAIN LOOP
-        @scan_tqdm(int(config["NUM_UPDATES"]))
+        @scan_tqdm(int(config["NUM_UPDATES"]) - start)
         def _update_step(update_runner_state, unused):
             # COLLECT TRAJECTORIES
             runner_state, update_steps = update_runner_state
@@ -411,6 +413,8 @@ def make_train(config, update_step=0):
                 })
             update_steps = update_steps + 1
             runner_state = (train_state, env_state, last_obs, last_done, hstate, rng)
+            if checkpoint is not None:
+                checkpoint.maybe_save(update_steps, runner_state)
             return (runner_state, update_steps), None
 
         rng, _rng = jax.random.split(rng)
@@ -422,8 +426,15 @@ def make_train(config, update_step=0):
             init_hstate,
             _rng,
         )
+        if resume is not None:
+            params, opt_state, tx_step, rest = resume
+            # Restored Adam counters already include the completed updates.
+            train_state = train_state.replace(params=params, opt_state=opt_state, step=tx_step)
+            runner_state = (train_state, *rest)
+            update_step = start
+        remaining = int(config["NUM_UPDATES"]) - start
         runner_state, _ = jax.lax.scan(
-            _update_step, (runner_state, update_step), jnp.arange(int(config["NUM_UPDATES"])), int(config["NUM_UPDATES"])
+            _update_step, (runner_state, update_step), jnp.arange(remaining), remaining
         )
         return {"runner_state": runner_state}
 
@@ -442,8 +453,10 @@ def main(config):
     config["filepath"] = str(output)
     wandb.init(project=config["PROJECT"], mode=config["WANDB_MODE"], config=config,
                name=f"E3T_IDAAC_{layout}_{seed}")
-    train = jax.jit(make_train(config))
-    result = train(jax.random.PRNGKey(seed))
+    mid = RollingCheckpoint(config, "e3t")
+    resume = mid.load(config["RESUME"])
+    train = jax.jit(make_train(config, checkpoint=mid))
+    result = train(jax.random.PRNGKey(seed), resume=resume)
     runner, updates = result["runner_state"]
     checkpoint = output / f"seed{seed}_ckpt0_e3t_idaac_updates{int(updates)}.pkl"
     temporary = checkpoint.with_suffix(".tmp")

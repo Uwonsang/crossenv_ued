@@ -1,5 +1,6 @@
 """Single-layout FCP with an IDAAC ego and frozen original FCP population policies."""
 import pickle
+from baselines.CEC.idaac_checkpoint import RollingCheckpoint
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -19,7 +20,8 @@ from baselines.CEC.fcp_general import (
     ActorCriticRNN, ScannedRNN, Transition, batchify, initialize_environment, unbatchify,
 )
 
-def make_train(config, update_step=0):
+def make_train(config, update_step=0, checkpoint=None):
+    start = checkpoint.start if checkpoint else 0
     env = initialize_environment(config)
     
     config["NUM_ACTORS"] = env.num_agents * config["NUM_ENVS"]
@@ -50,7 +52,7 @@ def make_train(config, update_step=0):
         frac = jnp.maximum(1e-9, frac)
         return config["LR"] * frac
 
-    def train(rng, frozen_param_stack, model_params=None, update_step=0, num_stacked_params=1):
+    def train(rng, frozen_param_stack, model_params=None, update_step=0, num_stacked_params=1, resume=None):
         # INIT NETWORK
         partner = ActorCriticRNN(env.action_space(env.agents[0]).n, config=config)
         initialize_carry = IDAACEgo.initialize_carry
@@ -104,7 +106,7 @@ def make_train(config, update_step=0):
         init_hstate = initialize_carry(config["NUM_ACTORS"], config["GRU_HIDDEN_DIM"])
 
         # TRAIN LOOP
-        @scan_tqdm(int(config["NUM_UPDATES"]))
+        @scan_tqdm(int(config["NUM_UPDATES"]) - start)
         def _update_step(update_runner_state, unused, frozen_param_stack=frozen_param_stack, num_stacked_params=num_stacked_params):
             # COLLECT TRAJECTORIES
             runner_state, update_steps = update_runner_state
@@ -414,6 +416,8 @@ def make_train(config, update_step=0):
                 })
             update_steps = update_steps + 1
             runner_state = (train_state, env_state, last_obs, last_done, hstate, rng)
+            if checkpoint is not None:
+                checkpoint.maybe_save(update_steps, runner_state)
             return (runner_state, update_steps), None
 
         rng, _rng = jax.random.split(rng)
@@ -425,8 +429,15 @@ def make_train(config, update_step=0):
             init_hstate,
             _rng,
         )
+        if resume is not None:
+            params, opt_state, tx_step, rest = resume
+            # Restored Adam counters already include the completed updates.
+            train_state = train_state.replace(params=params, opt_state=opt_state, step=tx_step)
+            runner_state = (train_state, *rest)
+            update_step = start
+        remaining = int(config["NUM_UPDATES"]) - start
         runner_state, _ = jax.lax.scan(
-            _update_step, (runner_state, update_step), jnp.arange(int(config["NUM_UPDATES"])), int(config["NUM_UPDATES"])
+            _update_step, (runner_state, update_step), jnp.arange(remaining), remaining
         )
         return {"runner_state": runner_state}
 
@@ -457,8 +468,10 @@ def main(config):
     params = jax.tree_util.tree_map(lambda *xs: jnp.stack(xs), *partners)
     wandb.init(project=config["PROJECT"], mode=config["WANDB_MODE"], config=config,
                name=f"FCP_IDAAC_{layout}_{seed}")
-    train = jax.jit(make_train(config))
-    result = train(jax.random.PRNGKey(seed), params, num_stacked_params=len(partners))
+    mid = RollingCheckpoint(config, "fcp")
+    resume = mid.load(config["RESUME"])
+    train = jax.jit(make_train(config, checkpoint=mid))
+    result = train(jax.random.PRNGKey(seed), params, num_stacked_params=len(partners), resume=resume)
     runner, updates = result["runner_state"]
     checkpoint = output / f"seed{seed}_ckpt0_fcp_improved_updates{int(updates)}.pkl"
     temporary = checkpoint.with_suffix(".tmp")

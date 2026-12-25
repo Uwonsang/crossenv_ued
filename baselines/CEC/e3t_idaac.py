@@ -1,6 +1,8 @@
 """Single-layout E3T with IDAAC auxiliary losses on the untempered seat."""
 import distrax
+import os
 import pickle
+import yaml
 from baselines.CEC.idaac_checkpoint import RollingCheckpoint
 from baselines.CEC.idaac_gsnr import log_gsnr
 import jax
@@ -453,10 +455,22 @@ def main(config):
     output = Path(config["E3T_OUTPUT_DIR"] or f"ckpts/e3t_idaac/{layout}/seed{seed}")
     output.mkdir(parents=True, exist_ok=True)
     config["filepath"] = str(output)
-    wandb.init(project=config["PROJECT"], mode=config["WANDB_MODE"], config=config,
-               name=f"E3T_IDAAC_{layout}_{seed}")
     mid = RollingCheckpoint(config, "e3t")
     resume = mid.load(config["RESUME"])
+    options = {}
+    if config["WANDB_MODE"] == "online":
+        private = Path(os.environ.get("PRIVATE_YAML", "private.yaml"))
+        if private.is_file():
+            with private.open() as stream:
+                os.environ["WANDB_API_KEY"] = yaml.safe_load(stream)["wandb_key"]
+        run_file = output / "wandb_run_id.txt"
+        if resume is not None and run_file.exists():
+            options.update(id=run_file.read_text().strip(), resume="allow")
+    run = wandb.init(entity=config["ENTITY"], project=config["PROJECT"],
+                     mode=config["WANDB_MODE"], config=config,
+                     name=f"E3T_IDAAC_{layout}_seed{seed}", **options)
+    if config["WANDB_MODE"] == "online":
+        run_file.write_text(run.id + "\n")
     train = jax.jit(make_train(config, checkpoint=mid))
     result = train(jax.random.PRNGKey(seed), resume=resume)
     runner, updates = result["runner_state"]
@@ -466,6 +480,7 @@ def main(config):
         pickle.dump({"params": runner[0].params, "key": runner[-1], "update_steps": int(updates)}, stream)
     temporary.replace(checkpoint)
     print(f"Saved {checkpoint}")
+    wandb.finish()
 
 
 if __name__ == "__main__":

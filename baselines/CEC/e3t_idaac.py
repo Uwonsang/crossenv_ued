@@ -2,6 +2,7 @@
 import distrax
 import pickle
 from baselines.CEC.idaac_checkpoint import RollingCheckpoint
+from baselines.CEC.idaac_gsnr import log_gsnr
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -231,7 +232,7 @@ def make_train(config, update_step=0, checkpoint=None):
             advantages, targets = _calculate_gae(traj_batch, last_val)
 
             # UPDATE NETWORK
-            def _update_epoch(update_state, unused):
+            def _update_epoch(update_state, epoch):
                 def _update_minbatch(train_state, batch_info):
                     init_hstate, traj_batch, advantages, targets, actor_mask = batch_info
 
@@ -343,6 +344,7 @@ def make_train(config, update_step=0, checkpoint=None):
                     shuffled_batch,
                 )
 
+                log_gsnr(config, update_steps + 1, epoch, network, train_state.params, minibatches)
                 train_state, total_loss = jax.lax.scan(
                     _update_minbatch, train_state, minibatches
                 )
@@ -367,7 +369,7 @@ def make_train(config, update_step=0, checkpoint=None):
                 rng,
             )
             update_state, loss_info = jax.lax.scan(
-                _update_epoch, update_state, None, config["UPDATE_EPOCHS"]
+                _update_epoch, update_state, jnp.arange(config["UPDATE_EPOCHS"]), config["UPDATE_EPOCHS"]
             )
             train_state = update_state[0]
             metric = traj_batch.info

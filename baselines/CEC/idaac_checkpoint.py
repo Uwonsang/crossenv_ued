@@ -18,7 +18,7 @@ class RollingCheckpoint:
             self.interval = max(1, self.total // 100)
         if self.interval < 0:
             raise ValueError("SAVE_INTERVAL must be nonnegative")
-        ignored = {"filepath", "SAVE_INTERVAL", "RESUME", "WANDB_MODE", "PROJECT",
+        ignored = {"filepath", "GSNR_INTERVAL", "SAVE_INTERVAL", "RESUME", "WANDB_MODE", "PROJECT",
                    "E3T_OUTPUT_DIR", "FCP_OUTPUT_DIR"}
         self.signature = (algorithm, {k: copy.deepcopy(v) for k, v in config.items() if k not in ignored})
         self.start = 0

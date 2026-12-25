@@ -14,3 +14,5 @@ FCP_filepath: /mnt/nas/wonsang/crossenv_ued/models/ICRL/IPPO
 # Completed updates between saves. null = 1%, 0 = disabled.
 SAVE_INTERVAL: null
 RESUME: true
+# First update and every N updates. Set 0 to disable.
+GSNR_INTERVAL: 3662

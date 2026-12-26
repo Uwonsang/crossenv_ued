@@ -5,6 +5,7 @@ import pickle
 from pathlib import Path
 
 import jax
+import jax.numpy as jnp
 import numpy as np
 
 
@@ -19,7 +20,7 @@ class RollingCheckpoint:
         if self.interval < 0:
             raise ValueError("SAVE_INTERVAL must be nonnegative")
         ignored = {"filepath", "GSNR_INTERVAL", "SAVE_INTERVAL", "RESUME", "WANDB_MODE", "PROJECT",
-                   "E3T_OUTPUT_DIR", "FCP_OUTPUT_DIR"}
+                   "IPPO_OUTPUT_DIR", "E3T_OUTPUT_DIR", "FCP_OUTPUT_DIR"}
         self.signature = (algorithm, {k: copy.deepcopy(v) for k, v in config.items() if k not in ignored})
         self.start = 0
 
@@ -60,3 +61,33 @@ class RollingCheckpoint:
                 tuple(rest), ordered=True),
             lambda: None,
         )
+
+
+class BestCheckpoint:
+    """Keep the highest completed-episode mean, independent of rolling saves."""
+
+    def __init__(self, config, start):
+        self.path = Path(config["filepath"]) / f"seed{config['SEED']}_best.pkl"
+        self.initial_best = float("-inf")
+        if start and self.path.is_file():
+            with self.path.open("rb") as stream:
+                self.initial_best = float(pickle.load(stream)["returns"])
+
+    def _write(self, params, score, step):
+        temporary = self.path.with_suffix(".tmp")
+        with temporary.open("wb") as stream:
+            pickle.dump({"params": jax.device_get(params), "returns": float(score),
+                         "update_steps": int(step)}, stream)
+        temporary.replace(self.path)
+
+    def update(self, best, params, step, returns, completed):
+        count = completed.sum()
+        score = (returns * completed).sum() / jnp.maximum(count, 1)
+        improved = (count > 0) & (score > best)
+        jax.lax.cond(
+            improved,
+            lambda: jax.experimental.io_callback(
+                self._write, None, params, score, step, ordered=True),
+            lambda: None,
+        )
+        return jnp.where(improved, score, best), score

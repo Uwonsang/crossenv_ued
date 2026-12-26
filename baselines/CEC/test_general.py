@@ -38,6 +38,9 @@ def initialize_environment(config):
     config["ENV_KWARGS"]["layout"] = overcooked_layouts[layout_name]
     env = jaxmarl.make(config["ENV_NAME"], **config["ENV_KWARGS"])
 
+    if config["model_name"] in ("FCP_IDAAC", "IPPO_IDAAC") and not config["ENV_KWARGS"]["check_held_out"]:
+        config["obs_dim"] = env.observation_space(env.agents[0]).shape
+        return env
     if config["ENV_NAME"] == "overcooked":
         def reset_env(key):
             def reset_sub_dict(key, fn):
@@ -156,8 +159,9 @@ def get_rollouts(model_param_1, model_param_2, config, env, network, seed=0):
     def get_rollout(rng, train_state_params_1=model_param_1, train_state_params_2=model_param_2, env=env, config=config):
         rng, _rng = jax.random.split(rng)
         obsv, env_state = env.reset(_rng)
-        init_hstate_1 = ScannedRNN.initialize_carry(env.num_agents, config["GRU_HIDDEN_DIM"])
-        init_hstate_2 = ScannedRNN.initialize_carry(env.num_agents, config["GRU_HIDDEN_DIM"])
+        carry_fn = network.initialize_carry if config["model_name"] in ("FCP_IDAAC", "IPPO_IDAAC") else ScannedRNN.initialize_carry
+        init_hstate_1 = carry_fn(env.num_agents, config["GRU_HIDDEN_DIM"])
+        init_hstate_2 = carry_fn(env.num_agents, config["GRU_HIDDEN_DIM"])
         done_batch = jnp.zeros(env.num_agents, dtype=bool)
         
         init_carry = (train_state_params_1, train_state_params_2, env_state, obsv, done_batch, init_hstate_1, init_hstate_2, rng)
@@ -193,6 +197,10 @@ def main(config):
     def find_model_path(seed):
         if config["model_name"] == "CEC":
             patterns = [f"{config['MODEL_PATH']}/CEC/seed{seed}/seed{seed}_ckpt0_improved_updates58593.pkl"] 
+        elif config["model_name"] in ("FCP_IDAAC", "IPPO_IDAAC"):
+            model = config["model_name"]
+            suffix = "ippo_idaac" if model == "IPPO_IDAAC" else "fcp_improved"
+            patterns = [f"{config['MODEL_PATH']}/{model}/{config['ENV_KWARGS']['layout']}/seed{seed}/seed{seed}_ckpt0_{suffix}_updates366210.pkl"]
         elif config["model_name"] == "FCP":
             patterns = [
                 f"{config['MODEL_PATH']}/FCP/{config['ENV_KWARGS']['layout']}/seed{seed}/fcp_seed{seed}_best.pkl",
@@ -227,7 +235,9 @@ def main(config):
                 param_list.append(model_params)
                 seed_list.append(seed)
                 del previous_ckpt
-        except:
+        except Exception:
+            if config["model_name"] in ("FCP_IDAAC", "IPPO_IDAAC"):
+                raise
             continue
     
     if len(param_list) == 0:
@@ -251,6 +261,10 @@ def main(config):
         network = ActorCriticRNN(env.action_space("agent_0").n, config=config)
     elif config["model_name"] == "E3T":
         network = ActorCriticE3T(env.action_space("agent_0").n, config=config)
+    elif config["model_name"] in ("FCP_IDAAC", "IPPO_IDAAC"):
+        from idaac_network import ActorCriticRNN as IDAAC
+        config["IDAAC_USE_NONLINEAR_CLF"] = False
+        network = IDAAC(env.action_space("agent_0").n, config=config)
     
     ##################
     # Evaluate pairs
@@ -265,6 +279,8 @@ def main(config):
         rewards = trajectories[4]['agent_0'].sum(axis=1)  # axis 1 is originally each timestep in a single trajectory, want cumulative reward by end
         true_seed_1 = seed_list[seed_1]
         true_seed_2 = seed_list[seed_2]
+        if config["model_name"] in ("FCP_IDAAC", "IPPO_IDAAC") and not config["TEST_KWARGS"]["plot"]:
+            return true_seed_1, true_seed_2, rewards, None, None
         return (true_seed_1, true_seed_2, rewards, trajectories, init_env_states)
     
     if not config['TEST_KWARGS']['plot']:

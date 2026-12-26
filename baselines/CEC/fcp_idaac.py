@@ -1,6 +1,6 @@
 """Single-layout FCP with an IDAAC ego and frozen original FCP population policies."""
 import pickle
-from baselines.CEC.idaac_checkpoint import RollingCheckpoint
+from baselines.CEC.idaac_checkpoint import BestCheckpoint, RollingCheckpoint
 from baselines.CEC.idaac_gsnr import log_gsnr
 import jax
 import jax.numpy as jnp
@@ -23,6 +23,7 @@ from baselines.CEC.fcp_general import (
 
 def make_train(config, update_step=0, checkpoint=None):
     start = checkpoint.start if checkpoint else 0
+    best_checkpoint = BestCheckpoint(config, start)
     env = initialize_environment(config)
     
     config["NUM_ACTORS"] = env.num_agents * config["NUM_ENVS"]
@@ -110,7 +111,7 @@ def make_train(config, update_step=0, checkpoint=None):
         @scan_tqdm(int(config["NUM_UPDATES"]) - start)
         def _update_step(update_runner_state, unused, frozen_param_stack=frozen_param_stack, num_stacked_params=num_stacked_params):
             # COLLECT TRAJECTORIES
-            runner_state, update_steps = update_runner_state
+            runner_state, update_steps, best = update_runner_state
 
             def _env_step(runner_state, unused):
                 train_state, env_state, last_obs, last_done, hstate, rng, frozen_param, other_hstate, frozen_is_agent_1 = runner_state
@@ -410,9 +411,12 @@ def make_train(config, update_step=0, checkpoint=None):
                 )
             completed = metric["returned_episode"][:, :, 0]
             returns = metric["returned_episode_returns"][:, :, 0]
+            best, score = best_checkpoint.update(
+                best, train_state.params, update_steps, returns, completed
+            )
             if config["WANDB_MODE"] != "disabled":
                 jax.debug.callback(callback, {
-                    "returns": (returns * completed).sum() / jnp.maximum(completed.sum(), 1),
+                    "returns": score,
                     "update_steps": update_steps,
                     "loss": metric["loss"],
                 })
@@ -420,7 +424,7 @@ def make_train(config, update_step=0, checkpoint=None):
             runner_state = (train_state, env_state, last_obs, last_done, hstate, rng)
             if checkpoint is not None:
                 checkpoint.maybe_save(update_steps, runner_state)
-            return (runner_state, update_steps), None
+            return (runner_state, update_steps, best), None
 
         rng, _rng = jax.random.split(rng)
         runner_state = (
@@ -439,9 +443,10 @@ def make_train(config, update_step=0, checkpoint=None):
             update_step = start
         remaining = int(config["NUM_UPDATES"]) - start
         runner_state, _ = jax.lax.scan(
-            _update_step, (runner_state, update_step), jnp.arange(remaining), remaining
+            _update_step, (runner_state, update_step, best_checkpoint.initial_best),
+            jnp.arange(remaining), remaining
         )
-        return {"runner_state": runner_state}
+        return {"runner_state": runner_state[:2]}
 
     return train
 
